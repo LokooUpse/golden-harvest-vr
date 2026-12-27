@@ -39,6 +39,8 @@ export class PlayerController {
     this.cameraShakeEnabled = true;
     this.vrActive = false;
     this.vrWalkForward = false;
+    this.vrMoveForward = 0;
+    this.vrMoveRight = 0;
     this.vrRoll = 0;
 
     this.position = new THREE.Vector3(0, 1.72, 7.2);
@@ -345,8 +347,13 @@ export class PlayerController {
       if (isVehicle && this.cruiseControl && inputForward === 0 && Math.abs(this.joyMoveY) < 0.15) {
         inputForward = 1;
       }
-      if (this.vrActive && this.vrWalkForward && inputForward === 0) {
-        inputForward = 1;
+      if (this.vrActive) {
+        if (Math.abs(this.vrMoveForward) > 0.01 || Math.abs(this.vrMoveRight) > 0.01) {
+          inputForward += this.vrMoveForward;
+          inputRight += this.vrMoveRight;
+        } else if (this.vrWalkForward && inputForward === 0) {
+          inputForward = 1;
+        }
       }
       if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) inputRight += 1;
       if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) inputRight -= 1;

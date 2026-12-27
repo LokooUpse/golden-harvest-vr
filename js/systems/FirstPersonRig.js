@@ -100,6 +100,11 @@ export class FirstPersonRig {
     this.swingDuration = 0.44;
     this.isSwinging = false;
     this._swingHitFired = true;
+    this._impactRecoil = 0;
+    this._impactDir = 1;
+    this._vrManualPose = { active: false, handX: 0, handY: 0, swingSpeed: 0, swingDir: 1 };
+    this._vrSmoothHandX = 0;
+    this._vrSmoothHandY = 0;
     this.bobPhase = 0;
     this.steerSmoothed = 0;
     this.cameraPunch = 0;
@@ -644,6 +649,20 @@ export class FirstPersonRig {
     return 1.72;
   }
 
+  setVrManualToolPose({ active = false, handX = 0, handY = 0, swingSpeed = 0, swingDir = 1 } = {}) {
+    this._vrManualPose.active = Boolean(active);
+    this._vrManualPose.handX = handX;
+    this._vrManualPose.handY = handY;
+    this._vrManualPose.swingSpeed = swingSpeed;
+    this._vrManualPose.swingDir = swingDir || 1;
+  }
+
+  triggerImpactRecoil(intensity = 0.65, dir = 1) {
+    this._impactRecoil = Math.max(this._impactRecoil, Math.min(1.2, intensity));
+    this._impactDir = dir >= 0 ? 1 : -1;
+    this.cameraPunch = Math.max(this.cameraPunch || 0, Math.min(0.6, intensity * 0.45));
+  }
+
   triggerSwing(duration = 0.44) {
     this.isSwinging = true;
     this.swingTime = 0;
@@ -923,8 +942,42 @@ export class FirstPersonRig {
     let rotZ = 0;
     let rollKick = 0;
 
+    if (this._impactRecoil > 0.001) {
+      this._impactRecoil = Math.max(0, this._impactRecoil - dt * 6.5);
+    } else {
+      this._impactRecoil = 0;
+    }
+
     let swingHitFrame = false;
-    if (this.isSwinging) {
+    if (this._vrManualPose.active && !this.isSwinging) {
+      // Прямое 3D-управление косой/инструментом в руках правым стиком геймпада!
+      const blend = Math.min(1, dt * 18);
+      this._vrSmoothHandX += (this._vrManualPose.handX - this._vrSmoothHandX) * blend;
+      this._vrSmoothHandY += (this._vrManualPose.handY - this._vrSmoothHandY) * blend;
+      const hx = this._vrSmoothHandX;
+      const hy = this._vrSmoothHandY;
+      const rec = this._impactRecoil;
+      const rDir = this._impactDir;
+
+      posX = hx * 0.56 - rec * 0.06 * rDir;
+      posY = hy * 0.22 - Math.abs(hx) * 0.08 - rec * 0.04;
+      posZ = -0.10 - Math.max(0, hy) * 0.14 + rec * 0.10;
+      rotX = hy * 0.44 - rec * 0.18;
+      rotY = -hx * 1.42 + rec * 0.30 * rDir;
+      rotZ = -hx * 0.46;
+      rollKick = -hx * 0.022;
+
+      const sp = this._vrManualPose.swingSpeed || 0;
+      if (sp > 1.35) {
+        const op = Math.min(0.95, (sp - 1.35) / 3.0);
+        this.slashMesh.visible = true;
+        this.slashBundle.uniforms.uProgress.value = 0.5 + hx * 0.45;
+        this.slashBundle.uniforms.uOpacity.value = op;
+        if (this.slashBundle.isLegacy) this.slashBundle.material.opacity = op;
+      } else {
+        this.slashMesh.visible = false;
+      }
+    } else if (this.isSwinging) {
       this.swingTime += dt;
       const t = Math.min(1, this.swingTime / this.swingDuration);
       if (!this._swingHitFired && t >= 0.28) {
@@ -972,8 +1025,9 @@ export class FirstPersonRig {
       this.slashMesh.visible = false;
     }
 
-    this.root.position.set(bobX + posX, -bobY + posY, posZ);
-    this.root.rotation.set(rotX, rotY, rotZ);
+    const hitJitter = this._impactRecoil > 0.15 ? Math.sin(performance.now() * 0.09) * 0.014 * this._impactRecoil : 0;
+    this.root.position.set(bobX + posX + hitJitter, -bobY + posY, posZ + this._impactRecoil * 0.045);
+    this.root.rotation.set(rotX - this._impactRecoil * 0.09, rotY, rotZ);
 
     if (this._heldBaleVisible && this._heldBaleGroup) {
       const ch = this._throwCharge || 0;

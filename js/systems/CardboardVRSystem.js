@@ -7,6 +7,7 @@
 // - Управление без кнопок: гироскоп + взгляд вниз (ходьба) + взгляд вверх (3D-меню) + автокосьба
 
 import * as THREE from 'three';
+import { attachSculpted3DMenuFrame } from './VRDiegeticPack1.js';
 
 const DEG2RAD = Math.PI / 180;
 const _zee = new THREE.Vector3(0, 0, 1);
@@ -29,6 +30,12 @@ export const LENS_FIT_PRESETS = [
 
 // Пресеты глубины 3D-параллакса (eyeSep в мм). 0 = плоское стерео без двоения, 35 = мягкое 3D, 55 = глубокое 3D
 export const IPD_PRESETS_MM = [35, 55, 0];
+
+export const GYRO_SMOOTH_PRESETS = [
+  { id: 'smooth', label: 'ГИРО: ПЛАВНО', deadzone: 0.008, minRate: 4.2, maxRate: 14.5 },
+  { id: 'fast',   label: 'ГИРО: БЫСТРО', deadzone: 0.004, minRate: 7.8, maxRate: 19.0 },
+  { id: 'max',    label: 'ГИРО: МАКС',   deadzone: 0.013, minRate: 2.6, maxRate: 10.5 }
+];
 
 export const VR_STATION_LABELS = {
   bakery: 'Пекарня: сдать / продать',
@@ -53,6 +60,34 @@ export const VR_STATION_LABELS = {
   sandcastle_ruined: 'Восстановить замок'
 };
 
+const _fwdVec = new THREE.Vector3();
+
+/**
+ * Извлекает yaw и pitch напрямую из кватерниона камеры (без скачков gimbal lock).
+ */
+export function extractYawPitchFromQuaternion(q, out = { yaw: 0, pitch: 0, roll: 0 }) {
+  _fwdVec.set(0, 0, -1).applyQuaternion(q);
+  const horizLen = Math.hypot(_fwdVec.x, _fwdVec.z);
+  if (horizLen > 0.04) {
+    out.yaw = Math.atan2(-_fwdVec.x, -_fwdVec.z);
+  }
+  out.pitch = Math.max(-1.28, Math.min(1.22, Math.asin(Math.max(-1, Math.min(1, _fwdVec.y)))));
+  out.roll = 0;
+  return out;
+}
+
+/**
+ * Преобразует сырой кватернион [x, y, z, w] из аппаратного RelativeOrientationSensor (без магнитометра!)
+ * в кватернион камеры Three.js.
+ */
+export function computeRelativeSensorEuler(qArr, out = { yaw: 0, pitch: 0, roll: 0 }) {
+  if (!qArr || qArr.length < 4) return out;
+  // Sensor frame: +Z из экрана, +Y вверх по экрану -> преобразуем в камеру (-Z вперёд) поворотом на -90° по X
+  _gyroQuat.set(qArr[0], qArr[1], qArr[2], qArr[3]);
+  _gyroQuat.premultiply(_q1);
+  return extractYawPitchFromQuaternion(_gyroQuat, out);
+}
+
 export function computeGyroEuler(alphaDeg, betaDeg, gammaDeg, screenOrientDeg = 0, out = { yaw: 0, pitch: 0, roll: 0 }) {
   const alpha = (Number(alphaDeg) || 0) * DEG2RAD;
   const beta = (Number(betaDeg) || 0) * DEG2RAD;
@@ -65,11 +100,7 @@ export function computeGyroEuler(alphaDeg, betaDeg, gammaDeg, screenOrientDeg = 
   _q0.setFromAxisAngle(_zee, -orient);
   _gyroQuat.multiply(_q0);
 
-  _gyroEuler.setFromQuaternion(_gyroQuat, 'YXZ');
-  out.yaw = _gyroEuler.y;
-  out.pitch = Math.max(-1.28, Math.min(1.22, _gyroEuler.x));
-  out.roll = Math.max(-0.65, Math.min(0.65, _gyroEuler.z));
-  return out;
+  return extractYawPitchFromQuaternion(_gyroQuat, out);
 }
 
 export function normalizeAngleDelta(delta) {
@@ -86,23 +117,23 @@ export function normalizeAngleDelta(delta) {
  * - При быстром повороте головы мгновенно ускоряется (до rate ~14.5) без задержки
  * - Обнуляет roll (горизонт никогда не трясётся)
  */
-export function stabilizeGyroStep(raw, smoothed, dt) {
-  const safeDt = Math.max(0.004, Math.min(0.05, dt || 0.016));
+export function stabilizeGyroStep(raw, smoothed, dt, preset = GYRO_SMOOTH_PRESETS[0]) {
+  const safeDt = Math.max(0.004, Math.min(0.08, dt || 0.016));
   const dy = normalizeAngleDelta(raw.yaw - smoothed.yaw);
   const dp = raw.pitch - smoothed.pitch;
   const mag = Math.hypot(dy, dp);
 
-  // Мёртвая зона против высокочастотного шума дешёвого MEMS-гироскопа
-  const deadzone = 0.008;
+  const deadzone = preset?.deadzone ?? 0.008;
   if (mag < deadzone) {
     smoothed.roll = 0;
     return smoothed;
   }
 
-  // Скорость движения головы (рад/с) -> адаптивная частота среза
+  const minRate = preset?.minRate ?? 4.2;
+  const maxRate = preset?.maxRate ?? 14.5;
   const speed = mag / safeDt;
   const tSpeed = Math.max(0, Math.min(1, (speed - 0.22) / 1.15));
-  const rate = 4.2 + tSpeed * 10.3; // 4.2 в покое -> 14.5 при быстром повороте
+  const rate = minRate + tSpeed * (maxRate - minRate);
   const alpha = Math.min(1, 1 - Math.exp(-rate * safeDt));
 
   // Вычитаем границу мёртвой зоны плавно (без рывка)
@@ -208,6 +239,10 @@ export class CardboardVRSystem {
     this.menuOpen = false;
     this.lensFitIndex = 0; // 0 = Узко (60мм) — лучше всего сводится на 20:9 смартфонах
     this.ipdIndex = 0;     // 0 = 35мм (мягкое 3D без двоения)
+    this.gyroPresetIndex = 0;
+    this.comfortVignetteEnabled = true;
+    this._vignetteOpacity = 0;
+    this._vignetteFlash = 0;
     this.sharpnessHigh = false; // false = Баланс 30 FPS (1.15..1.55), true = Макс (до 1.95)
     this._vrAdaptiveDpr = 1.35;
     this._vrDprState = { lowAccum: 0, highAccum: 0 };
@@ -224,6 +259,10 @@ export class CardboardVRSystem {
     // Гироскоп
     this.gyroAvailable = false;
     this._gyroBound = false;
+    this._relSensor = null;
+    this._usingRelSensor = false;
+    this._gpTeleportHeld = false;
+    this._gamepadConnected = false;
     this._needsYawSync = false;
     this._rawGyro = { yaw: 0, pitch: 0, roll: 0 };
     this._smoothedGyro = { yaw: 0, pitch: 0, roll: 0 };
@@ -301,6 +340,95 @@ export class CardboardVRSystem {
     const cap = this.sharpnessHigh ? 1.95 : 1.55;
     const target = this.sharpnessHigh ? Math.max(this._vrAdaptiveDpr, 1.65) : this._vrAdaptiveDpr;
     return Math.min(devPr, cap, Math.max(1.15, target));
+  }
+
+  getGyroPreset() {
+    return GYRO_SMOOTH_PRESETS[this.gyroPresetIndex] || GYRO_SMOOTH_PRESETS[0];
+  }
+
+  cycleGyroPreset() {
+    this.gyroPresetIndex = (this.gyroPresetIndex + 1) % GYRO_SMOOTH_PRESETS.length;
+    const p = this.getGyroPreset();
+    this.showToast(p.label, 'gold');
+    this._redrawMenuAtlas();
+    return p.label;
+  }
+
+  toggleComfortVignette() {
+    this.comfortVignetteEnabled = !this.comfortVignetteEnabled;
+    if (!this.comfortVignetteEnabled && this._vignetteMesh) {
+      this._vignetteOpacity = 0;
+      this._vignetteMesh.visible = false;
+    }
+    this.showToast(this.comfortVignetteEnabled ? 'Виньетка комфорта: ВКЛ' : 'Виньетка комфорта: ВЫКЛ', 'gold');
+    this._redrawMenuAtlas();
+    return this.comfortVignetteEnabled;
+  }
+
+  toggleSharpness() {
+    this.sharpnessHigh = !this.sharpnessHigh;
+    this.cb.onDprChanged?.(this.getTargetDpr());
+    this.showToast(this.sharpnessHigh ? 'Чёткость VR: МАКС' : 'Чёткость VR: АВТО 30 FPS', 'gold');
+    this._redrawMenuAtlas();
+    return this.sharpnessHigh;
+  }
+
+  applySnapTurn(deltaRad) {
+    this._yawOffset = normalizeAngleDelta(this._yawOffset + deltaRad);
+    if (this.playerCtrl) {
+      this.playerCtrl.yaw = normalizeAngleDelta(this.playerCtrl.yaw + deltaRad);
+    }
+    if (this.comfortVignetteEnabled) {
+      this._vignetteFlash = Math.max(this._vignetteFlash, 0.55);
+    }
+    this.sound?.play?.('slot_tick', { volume: 0.45 });
+  }
+
+  setGamepadConnected(isConnected) {
+    if (this._gamepadConnected !== Boolean(isConnected)) {
+      this._gamepadConnected = Boolean(isConnected);
+      this._lastHudKey = '';
+    }
+  }
+
+  setGamepadTeleportHold(held) {
+    const next = Boolean(held);
+    if (this._gpTeleportHeld && !next && this._tpHasAnchor && this.playerCtrl && !this.menuOpen) {
+      // Отпустили L2 — мгновенный плавный рывок к маркеру!
+      this._tpTimer = 0;
+      this._tpHasAnchor = false;
+      this._gazeCooldown = 0.25;
+      if (this._tpMarkerGroup) this._tpMarkerGroup.visible = false;
+      this._tpDash = {
+        sx: this.playerCtrl.position.x,
+        sz: this.playerCtrl.position.z,
+        tx: this._tpAnchor.x,
+        tz: this._tpAnchor.z,
+        t: 0
+      };
+      this.sound?.play?.('slot_tick', { volume: 0.75 });
+    }
+    this._gpTeleportHeld = next;
+  }
+
+  triggerHoveredMenuOrAction() {
+    if (this.menuOpen && this._gazeTargetId && this._gazeTargetId !== 'context_interact') {
+      const btn = this._menuButtons.find((x) => x.id === this._gazeTargetId);
+      if (btn) {
+        this._gazeProgress = 0;
+        this._gazeTargetId = null;
+        this._gazeCooldown = 0.35;
+        this.sound?.play?.('ui_btn', { volume: 0.7 });
+        btn.onTrigger?.();
+        return true;
+      }
+    }
+    if (!this.menuOpen && this._nearStation) {
+      this.sound?.play?.('ui_btn', { volume: 0.7 });
+      this.cb.onTriggerInteract?.();
+      return true;
+    }
+    return false;
   }
 
   cycleMoveMode() {
@@ -394,6 +522,34 @@ export class CardboardVRSystem {
     this._hudMesh.renderOrder = 950;
     this._vrRigGroup.add(this._hudMesh);
 
+    // 1a. Комфорт-виньетка против укачивания (0 draw calls в покое, мягкое затемнение краёв при движении)
+    const vigCanvas = document.createElement('canvas');
+    vigCanvas.width = 256;
+    vigCanvas.height = 256;
+    const vCtx = vigCanvas.getContext('2d');
+    const grad = vCtx.createRadialGradient(128, 128, 52, 128, 128, 128);
+    grad.addColorStop(0.0, 'rgba(0, 0, 0, 0.0)');
+    grad.addColorStop(0.55, 'rgba(0, 0, 0, 0.0)');
+    grad.addColorStop(0.82, 'rgba(0, 0, 0, 0.72)');
+    grad.addColorStop(1.0, 'rgba(0, 0, 0, 0.98)');
+    vCtx.fillStyle = grad;
+    vCtx.fillRect(0, 0, 256, 256);
+    const vigTex = new THREE.CanvasTexture(vigCanvas);
+    vigTex.generateMipmaps = false;
+    vigTex.minFilter = THREE.LinearFilter;
+    this._vignetteMat = new THREE.MeshBasicMaterial({
+      map: vigTex,
+      transparent: true,
+      opacity: 0,
+      depthTest: false,
+      depthWrite: false
+    });
+    this._vignetteMesh = new THREE.Mesh(new THREE.PlaneGeometry(4.8, 4.8), this._vignetteMat);
+    this._vignetteMesh.position.set(0, 0, -1.6);
+    this._vignetteMesh.renderOrder = 940;
+    this._vignetteMesh.visible = false;
+    this._vrRigGroup.add(this._vignetteMesh);
+
     // 1b. 3D-маркер телепортации (яркое кольцо + заполняемый диск + луч на земле)
     this._tpMarkerGroup = new THREE.Group();
     this._tpMarkerGroup.visible = false;
@@ -475,7 +631,7 @@ export class CardboardVRSystem {
 
     this._menuCanvas = document.createElement('canvas');
     this._menuCanvas.width = 1024;
-    this._menuCanvas.height = 512;
+    this._menuCanvas.height = 720;
     this._menuCtx = this._menuCanvas.getContext('2d');
     this._menuTex = new THREE.CanvasTexture(this._menuCanvas);
     this._menuTex.colorSpace = THREE.SRGBColorSpace;
@@ -483,8 +639,8 @@ export class CardboardVRSystem {
     this._menuTex.magFilter = THREE.LinearFilter;
     this._menuTex.generateMipmaps = false;
 
-    const menuW = 3.15;
-    const menuH = 1.68;
+    const menuW = 3.25;
+    const menuH = 2.28;
     const menuPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(menuW, menuH),
       new THREE.MeshBasicMaterial({
@@ -496,6 +652,7 @@ export class CardboardVRSystem {
     );
     menuPlane.renderOrder = 968;
     this._menuGroup.add(menuPlane);
+    attachSculpted3DMenuFrame(this._menuGroup, 3.25, 2.28);
 
     const defs = [
       {
@@ -541,6 +698,33 @@ export class CardboardVRSystem {
         }
       },
       {
+        id: 'gyro',
+        getLabel: () => this.getGyroPreset().label,
+        getSub: () => 'Стабилизация',
+        getAccent: () => '#ff9800',
+        onTrigger: () => {
+          this.cycleGyroPreset();
+        }
+      },
+      {
+        id: 'vignette',
+        getLabel: () => (this.comfortVignetteEnabled ? 'ВИНЬЕТКА: ВКЛ' : 'ВИНЬЕТКА: ВЫКЛ'),
+        getSub: () => 'Комфорт в движ.',
+        getAccent: () => (this.comfortVignetteEnabled ? '#43a047' : '#757575'),
+        onTrigger: () => {
+          this.toggleComfortVignette();
+        }
+      },
+      {
+        id: 'sharp',
+        getLabel: () => (this.sharpnessHigh ? 'ЧЁТКОСТЬ: МАКС' : 'ЧЁТКОСТЬ: АВТО'),
+        getSub: () => 'Баланс FPS / HD',
+        getAccent: () => (this.sharpnessHigh ? '#ab47bc' : '#5c6bc0'),
+        onTrigger: () => {
+          this.toggleSharpness();
+        }
+      },
+      {
         id: 'lens',
         getLabel: () => this.getLensPreset().label,
         getSub: () => 'Сведение глаз',
@@ -570,6 +754,15 @@ export class CardboardVRSystem {
         }
       },
       {
+        id: 'close',
+        getLabel: () => 'ЗАКРЫТЬ',
+        getSub: () => 'Вернуться в игру',
+        getAccent: () => '#2e7d32',
+        onTrigger: () => {
+          this.setMenuOpen(false);
+        }
+      },
+      {
         id: 'exit',
         getLabel: () => 'ВЫЙТИ ИЗ VR',
         getSub: () => 'Обычный экран',
@@ -582,7 +775,7 @@ export class CardboardVRSystem {
 
     const hitMat = new THREE.MeshBasicMaterial({ visible: false });
     const cellW = menuW / 4;
-    const cellH = menuH / 2;
+    const cellH = menuH / 3;
 
     this._menuButtons = defs.map((def, i) => {
       const col = i % 4;
@@ -614,7 +807,7 @@ export class CardboardVRSystem {
     ctx.fill();
 
     const cw = w / 4;
-    const ch = h / 2;
+    const ch = h / 3;
     for (const b of this._menuButtons) {
       const x = b.col * cw + 12;
       const y = b.row * ch + 12;
@@ -727,6 +920,7 @@ export class CardboardVRSystem {
       snap.fps ?? '',
       this.moveMode,
       this.autoWalk ? 1 : 0,
+      this._gamepadConnected ? 1 : 0,
       this._toastTimer > 0 ? this._toastText : '',
       this._gazeLabel
     ].join('|');
@@ -787,7 +981,8 @@ export class CardboardVRSystem {
     ctx.fillStyle = '#ffffff';
     ctx.font = 'bold 44px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(isTp ? 'ТЕЛЕПОРТ' : (this.autoWalk ? 'ИДУ' : 'СТОП'), 181, 238);
+    const gpPrefix = this._gamepadConnected ? '🎮 ' : '';
+    ctx.fillText(gpPrefix + (isTp ? 'ТЕЛЕПОРТ' : (this.autoWalk ? 'ИДУ' : 'СТОП')), 181, 238, 270);
 
     ctx.textAlign = 'left';
     ctx.font = 'bold 46px sans-serif';
@@ -868,6 +1063,37 @@ export class CardboardVRSystem {
       document.body?.classList?.add('vr-active');
 
       const bindGyro = () => {
+        // 1) Пробуем аппаратный RelativeOrientationSensor (60 Гц, гироскоп+акселерометр БЕЗ трясущегося магнитометра!)
+        if (!this._relSensor && typeof window !== 'undefined' && typeof window.RelativeOrientationSensor === 'function') {
+          try {
+            const sensor = new window.RelativeOrientationSensor({ frequency: 60, referenceFrame: 'screen' });
+            sensor.addEventListener('reading', () => {
+              if (!this.active || !sensor.quaternion) return;
+              this._usingRelSensor = true;
+              this.gyroAvailable = true;
+              computeRelativeSensorEuler(sensor.quaternion, this._rawGyro);
+              if (!this._gyroInitialized) {
+                this._gyroInitialized = true;
+                this._smoothedGyro.yaw = this._rawGyro.yaw;
+                this._smoothedGyro.pitch = this._rawGyro.pitch;
+                this._smoothedGyro.roll = 0;
+                if (this._needsYawSync && this.playerCtrl) {
+                  this._yawOffset = this.playerCtrl.yaw - this._rawGyro.yaw;
+                  this._needsYawSync = false;
+                }
+                this._setDebugPill(`VR · Аппаратный гироскоп 60Гц · ${this.getLensPreset().label}`, 2600);
+              }
+            });
+            sensor.addEventListener('error', () => {
+              this._usingRelSensor = false;
+            });
+            sensor.start();
+            this._relSensor = sensor;
+          } catch (_) {
+            this._usingRelSensor = false;
+          }
+        }
+        // 2) Всегда держим fallback на deviceorientation (игнорируется, если работает RelativeOrientationSensor)
         if (!this._gyroBound && typeof window !== 'undefined') {
           window.addEventListener('deviceorientation', this._onDeviceOrientation, true);
           this._gyroBound = true;
@@ -921,6 +1147,12 @@ export class CardboardVRSystem {
     this.autoWalk = false;
     this.menuOpen = false;
 
+    if (this._relSensor) {
+      try { this._relSensor.stop(); } catch (_) {}
+      this._relSensor = null;
+      this._usingRelSensor = false;
+    }
+    this._gpTeleportHeld = false;
     if (this._gyroBound && typeof window !== 'undefined') {
       window.removeEventListener('deviceorientation', this._onDeviceOrientation, true);
       this._gyroBound = false;
@@ -1011,7 +1243,7 @@ export class CardboardVRSystem {
   }
 
   _handleDeviceOrientation(ev) {
-    if (!this.active) return;
+    if (!this.active || this._usingRelSensor) return;
     if (ev.alpha === null && ev.beta === null && ev.gamma === null) return;
     this.gyroAvailable = true;
     const screenOrient = getScreenOrientationDeg();
@@ -1030,7 +1262,7 @@ export class CardboardVRSystem {
     }
   }
 
-  update(dt, { screenState, nearStation, hudSnapshot } = {}) {
+  update(dt, { screenState, nearStation, hudSnapshot, isMoving = false } = {}) {
     if (!this.active) return;
 
     if (this._toastTimer > 0) {
@@ -1042,10 +1274,27 @@ export class CardboardVRSystem {
     }
 
     if (this.gyroAvailable && this._gyroInitialized && this.playerCtrl) {
-      stabilizeGyroStep(this._rawGyro, this._smoothedGyro, dt);
+      stabilizeGyroStep(this._rawGyro, this._smoothedGyro, dt, this.getGyroPreset());
       this.playerCtrl.yaw = this._smoothedGyro.yaw + this._yawOffset;
       this.playerCtrl.pitch = this._smoothedGyro.pitch;
       this.playerCtrl.vrRoll = 0;
+    }
+
+    // Плавная комфорт-виньетка при ходьбе, телепорте или Snap-Turn (0 draw calls в покое!)
+    if (this._vignetteMesh && this._vignetteMat) {
+      if (this._vignetteFlash > 0) this._vignetteFlash = Math.max(0, this._vignetteFlash - dt * 2.8);
+      const targetVig = this.comfortVignetteEnabled
+        ? Math.max(this._vignetteFlash, this._tpDash ? 0.62 : (isMoving && !this.menuOpen ? 0.44 : 0))
+        : 0;
+      const vBlend = Math.min(1, dt * (targetVig > this._vignetteOpacity ? 10 : 6));
+      this._vignetteOpacity += (targetVig - this._vignetteOpacity) * vBlend;
+      if (this._vignetteOpacity > 0.015) {
+        this._vignetteMesh.visible = true;
+        this._vignetteMat.opacity = this._vignetteOpacity;
+      } else {
+        this._vignetteOpacity = 0;
+        this._vignetteMesh.visible = false;
+      }
     }
 
     // Плавный короткий рывок телепортации (0.14с — без резкого «прыжка» и без укачивания)
@@ -1161,7 +1410,8 @@ export class CardboardVRSystem {
       this._gazeTargetId = null;
       this._gazeProgress = 0;
 
-      if (this.moveMode === 'teleport' && !this.menuOpen && screenState === 'playing' && !this._tpDash && this._gazeCooldown <= 0 && pitch < -0.16 && pitch > -1.08 && this.playerCtrl) {
+      const wantTeleportAim = (this._gpTeleportHeld || this.moveMode === 'teleport') && !this.menuOpen && screenState === 'playing' && !this._tpDash && this._gazeCooldown <= 0 && pitch < -0.14 && pitch > -1.08 && this.playerCtrl;
+      if (wantTeleportAim) {
         // Режим ТЕЛЕПОРТА: точка на земле по взгляду (2.2м..15м)
         const eyeH = Math.max(1.2, this.camera.position.y);
         const rawDist = eyeH / Math.max(0.16, Math.tan(-pitch));
@@ -1178,7 +1428,7 @@ export class CardboardVRSystem {
           this._tpTimer += dt;
         }
 
-        const tpProg = Math.min(1, this._tpTimer / 0.80);
+        const tpProg = this._gpTeleportHeld ? 0.92 : Math.min(1, this._tpTimer / 0.80);
         if (this._tpMarkerGroup) {
           this._tpMarkerGroup.visible = true;
           this._tpMarkerGroup.position.set(this._tpAnchor.x, 0.04, this._tpAnchor.z);
@@ -1190,7 +1440,7 @@ export class CardboardVRSystem {
         activeProgress = tpProg;
         activeLabel = 'Телепорт...';
 
-        if (this._tpTimer >= 0.80) {
+        if (!this._gpTeleportHeld && this._tpTimer >= 0.80) {
           this._tpTimer = 0;
           this._tpHasAnchor = false;
           this._gazeCooldown = 0.45;

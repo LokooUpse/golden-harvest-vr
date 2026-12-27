@@ -57,6 +57,12 @@ import { buildCorkRifle450, applyCorkRifleAnim450 } from './render/CorkRifleMode
 import { mergeStaticGroupByMaterial } from './render/StaticBatcher.js';
 import { PlayerController } from './systems/PlayerController.js';
 import { CardboardVRSystem } from './systems/CardboardVRSystem.js';
+import { VRGamepadSystem } from './systems/VRGamepadSystem.js';
+import { VRHandInteractionSystem } from './systems/VRHandInteractionSystem.js';
+import { VRWristWatchHUD } from './systems/VRDiegeticPack1.js';
+import { VRFishingRig, VRShootingGalleryRig, computeVRGalleryAimRayNdc } from './systems/VRActivitiesPack2.js';
+import { VRObservatoryDome, VRApiaryRig } from './systems/VRWorldPack3.js';
+import { VRDrumKitRig, VRVehicleCabinRig, mapDrumDirectionToPiece } from './systems/VRVehiclesAndDrumsPack4.js';
 import { SoundManager } from './systems/SoundManager.js';
 import { BALE_PHYSICS, computeBaleLaunch } from './systems/BalePhysics.js';
 import { UIManager } from './ui/UIManager.js';
@@ -97,7 +103,7 @@ if ('serviceWorker' in navigator) {
   if (isLocal) {
     navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => r.unregister())).catch(() => {});
   } else {
-    navigator.serviceWorker.register('./sw.js?v=4.9.7').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=6.4.0').catch(() => {});
   }
 }
 
@@ -1722,7 +1728,13 @@ async function boot() {
       exitShootingGallery(false);
     },
     onGalleryAim: (clientX, clientY) => {
+      if (vrSystem?.active) {
+      const vrNdc = computeVRGalleryAimRayNdc(vrGamepad?._prevState?.rightX || 0, -(vrGamepad?._prevState?.rightY || 0));
+      galleryAimNdcX = vrNdc.x;
+      galleryAimNdcY = vrNdc.y;
+    } else {
       updateGalleryAim(clientX, clientY);
+    }
     },
     onGalleryShoot: (clientX, clientY) => {
       fireGalleryShot(clientX, clientY);
@@ -2403,6 +2415,12 @@ async function boot() {
       try { document.exitPointerLock(); } catch (_) {}
     }
     store.recordObservatorySession();
+    if (vrSystem?.active) {
+      vrObservatoryDome.open(store.state.observatory?.discoveredConstellations || []);
+      sound.play('ui_menu_open', { volume: 0.72 });
+      vrSystem.showToast('🔭 3D-Планетарий: смотри на созвездия! RT — зум, B — выход', 'gold');
+      return;
+    }
     resizeObservatoryCanvas();
     observatory.open(store.state.observatory?.discoveredConstellations || []);
     if (obsZoomEl) obsZoomEl.textContent = `${observatory.zoom.toFixed(1)}×`;
@@ -2695,6 +2713,80 @@ async function boot() {
 
   let vrSavedCastShadow = null;
   let vrSecondaryPropAccum = 0;
+  const vrGamepad = new VRGamepadSystem({
+    onConnect: (name) => {
+      vrSystem?.setGamepadConnected?.(true);
+      ui.showToast(`🎮 Геймпад подключён: ${name}`, 'good');
+      if (vrSystem?.active) vrSystem.showToast(`🎮 Геймпад: RB взять/бросить · ↑↓ рука · стик коса!`, 'gold');
+    },
+    onDisconnect: () => {
+      vrSystem?.setGamepadConnected?.(false);
+      fpRig?.setVrManualToolPose?.({ active: false });
+      if (playerCtrl) {
+        playerCtrl.vrMoveForward = 0;
+        playerCtrl.vrMoveRight = 0;
+      }
+      ui.showToast('Геймпад отключён', 'info');
+    }
+  });
+  vrGamepad.attach();
+  const vrHands = new VRHandInteractionSystem({
+    scene,
+    camera,
+    rendererCtx,
+    farmWorld,
+    sound,
+    particles,
+    callbacks: {
+      onToast: (msg, tone) => vrSystem?.showToast?.(msg, tone || 'info'),
+      onRumble: (intensity, dur) => vrGamepad?.rumble?.(intensity, dur),
+      onPowerAction: () => {
+        if (screenState === 'playing' && !vrSystem?.menuOpen && swingCooldownTimer <= 0) {
+          tryMowNow(true);
+        }
+      },
+      onDrumHit: () => {
+        vrSystem?.showToast?.('🥁 Бум! Живой удар по барабанам!', 'gold');
+      },
+      onPullBakeryLever: () => {
+        const prevStation = nearStation;
+        nearStation = 'bakery';
+        handleInteract();
+        nearStation = prevStation;
+        vrSystem?.showToast?.('⚙️ Рычаг пекарни запущен!', 'gold');
+      }
+    }
+  });
+  const vrWristHud = new VRWristWatchHUD(camera);
+  const vrFishingRig = new VRFishingRig(scene, camera);
+  const vrGalleryRig = new VRShootingGalleryRig(scene, camera);
+  const vrDrumRig = new VRDrumKitRig(camera);
+  const vrCabinRig = new VRVehicleCabinRig(camera);
+  let vrApiaryPulseTimer = 0;
+  const vrObservatoryDome = new VRObservatoryDome(scene, camera, {
+    onDiscover: (c) => {
+      const res = store.discoverConstellation(c.id);
+      syncWorldProgressionVisuals();
+      runAchievementCheck();
+      persistFullSave();
+      sound.play('order_complete', { volume: 0.9, pitch: 1.12 });
+      vrGamepad?.rumble?.(0.85, 160);
+      vrSystem?.showToast?.(`★ Созвездие открыто: ${c.name}! (${res?.totalDiscovered || ''}/8)`, 'gold');
+    }
+  });
+  const vrApiaryRig = new VRApiaryRig(scene, camera, {
+    onHarvestComplete: (hIdx) => {
+      const res = store.resolveHiveHarvest(hIdx, true);
+      syncWorldProgressionVisuals();
+      runAchievementCheck();
+      persistFullSave();
+      if (res?.ok && res?.harvested) {
+        sound.play('order_complete', { volume: 0.9 });
+        vrGamepad?.rumble?.(0.9, 170);
+        vrSystem?.showToast?.(`🍯 Собрана банка мёда! (В запасе: ${res.totalHoney})`, 'gold');
+      }
+    }
+  });
   const vrSystem = new CardboardVRSystem({
     scene,
     camera,
@@ -2713,6 +2805,46 @@ async function boot() {
         return getToolById(nextId)?.name || nextId;
       },
       onTriggerInteract: () => {
+        if (vrObservatoryDome?.active) {
+          vrObservatoryDome.close();
+          vrSystem?.showToast?.('Вышел из 3D-планетария', 'info');
+          return;
+        }
+        if (vrApiaryRig?.active) {
+          vrApiaryPulseTimer = 0.55;
+          sound.play('ui_wood_click', { volume: 0.6, pitch: 0.9 });
+          return;
+        }
+        if (drumKitActive) {
+          const piece = mapDrumDirectionToPiece(Math.sin(-(playerCtrl.yaw || 0)), (playerCtrl.pitch || 0) > 0.08);
+          hitDrum(piece);
+          vrDrumRig.triggerStrike(piece);
+          return;
+        }
+        if (galleryActive) {
+          fireGalleryShot(window.innerWidth * 0.5, window.innerHeight * 0.5);
+          return;
+        }
+        if (fishing.isActive()) {
+          if (fishing.phase !== 'reeling') {
+            const act = fishing.triggerAction();
+            if (act === 'cast') sound.play('harvest_pluck', { volume: 0.72 });
+            else if (act === 'hooked') sound.play('oven_ready', { volume: 0.8 });
+          } else {
+            fishingHoldActive = true;
+            setTimeout(() => { fishingHoldActive = false; }, 220);
+          }
+          return;
+        }
+        if (vrHands?.active) {
+          if (vrHands.isHoldingObject()) {
+            vrHands.releaseHeldProp(true);
+            return;
+          }
+          if (vrHands.hoveredTarget && vrHands.tryGrabHovered(false)) {
+            return;
+          }
+        }
         if (nearStation === 'shop') {
           const resMsg = vrQuickBuyCheapestUpgrade();
           vrSystem.showToast(resMsg, 'gold');
@@ -2775,6 +2907,8 @@ async function boot() {
           farmWorld?.setVrPerformanceMode?.(true);
           farmWorld?.setCloudShadowsEnabled?.(false);
           farmWorld?.setParallaxPbrEnabled?.(false);
+          vrHands?.setActive?.(true);
+          vrWristHud?.setActive?.(true);
           particles?.setQuality?.('low');
           rainSystem?.setQuality?.('low');
           screenState = 'playing';
@@ -2788,6 +2922,19 @@ async function boot() {
           vrSavedCastShadow = null;
           outlineMgr?.setConfig?.({ enabled: settings.outlines, thickness: settings.outlineThickness });
           wheatField?.setOutlineEnabled?.(settings.outlines, settings.outlineThickness);
+          vrHands?.setActive?.(false);
+          vrWristHud?.setActive?.(false);
+          vrFishingRig?.setActive?.(false);
+          vrGalleryRig?.setActive?.(false);
+          vrObservatoryDome?.close?.();
+          vrApiaryRig?.close?.();
+          vrDrumRig?.setActive?.(false);
+          vrCabinRig?.setActive?.(false);
+          fpRig?.setVrManualToolPose?.({ active: false });
+          if (playerCtrl) {
+            playerCtrl.vrMoveForward = 0;
+            playerCtrl.vrMoveRight = 0;
+          }
           wheatField?.setVrLodMode?.(false);
           wheatField?.setCloudShadowsEnabled?.(settings.cloudShadows);
           farmWorld?.setVrPerformanceMode?.(false);
@@ -2861,6 +3008,7 @@ async function boot() {
     }
   });
   document.getElementById('btn-vr-exit')?.addEventListener('click', () => vrSystem.exit());
+  document.getElementById('btn-vr-webxr')?.addEventListener('click', () => vrHands.toggleWebXRSession());
   document.getElementById('btn-vr-recenter')?.addEventListener('click', () => {
     vrSystem.recenter();
     vrSystem.showToast('Камера отцентрирована', 'good');
@@ -3073,7 +3221,7 @@ async function boot() {
     executeMowCut(tool, feverActive);
   }
 
-  function executeMowCut(tool, feverActive = false) {
+  function executeMowCut(tool, feverActive = false, vrSwing = null) {
     if (screenState !== 'playing') return;
     if (!tool.isVehicle && store.isBackpackFull()) {
       ui.showToast('Рюкзак полон — отнеси пшеницу в Пекарню', 'warn', 'bag_full');
@@ -3084,6 +3232,22 @@ async function boot() {
     const reachBonus = tool.isVehicle ? 0 : getHarvestReachBonus(store.state.upgrades);
     let reach = tool.reach + reachBonus;
     let halfW = tool.arcWidth * 0.5 + reachBonus * 0.5;
+
+    // Направленный силовой срез в VR от реального взмаха правого стика!
+    if (vrSwing && !tool.isVehicle) {
+      const yawOff = -(vrSwing.handX || 0) * 0.28;
+      if (Math.abs(yawOff) > 0.01) {
+        const c = Math.cos(yawOff);
+        const s = Math.sin(yawOff);
+        const fx = _fwd.x * c - _fwd.z * s;
+        const fz = _fwd.x * s + _fwd.z * c;
+        _fwd.set(fx, 0, fz);
+      }
+      if ((vrSwing.swingSpeed || 0) >= 4.0) {
+        reach *= 1.12;
+        halfW *= 1.18;
+      }
+    }
 
     if (tool.id === 'steel_scythe') {
       steelSwingCount = (steelSwingCount + 1) % 5;
@@ -3117,6 +3281,15 @@ async function boot() {
 
     if (res.cutTufts > 0) {
       sound.playMowHit({ toolId: tool.id, cutCount: res.cutTufts, goldenCount: res.goldenTufts });
+      // Тактильный импакт от реального среза пшеницы: отдача косы, вибрация геймпада и микро-хитстоп!
+      const impactIntensity = Math.min(1.0, 0.25 + res.cutTufts * 0.085);
+      fpRig?.triggerImpactRecoil?.(impactIntensity, vrGamepad?.connected ? (vrGamepad._prevState?.swingDir || 1) : 1);
+      if (vrSystem?.active || vrGamepad?.connected) {
+        vrGamepad.rumble(impactIntensity, Math.min(180, 48 + res.cutTufts * 11));
+        if (vrSystem?.active && res.cutTufts >= 5 && !tool.isVehicle) {
+          hitStopTimer = Math.max(hitStopTimer, 0.026);
+        }
+      }
       comboCount = Math.min(99, comboCount + 1);
       comboTimer = 3.2;
 
@@ -3493,6 +3666,7 @@ async function boot() {
     const seatIndex = fishing.seatIndex;
     const seat = farmWorld.getFishingSeatTransform(seatIndex);
     farmWorld.setFishingSeatState(seatIndex, null);
+    vrFishingRig?.setActive?.(false);
     fishing.standUp();
     fishingHoldActive = false;
     const exitFloor = farmWorld.getFloorHeightAt(seat.exitX, seat.exitZ, false, 0.28);
@@ -3606,6 +3780,7 @@ async function boot() {
   function exitDrumKit() {
     if (!drumKitActive) return;
     drumKitActive = false;
+    vrDrumRig?.setActive?.(false);
     drumKickPunch = 0;
     farmWorld.setDrumKitSeated(false);
     const seat = farmWorld.getDrumKitSeatTransform();
@@ -3758,6 +3933,10 @@ async function boot() {
     farmWorld.resetShootingGallery();
     farmWorld.setShootingGalleryActive(true, 1.0, false);
     farmWorld.ringShootingGalleryBell();
+    if (vrSystem?.active) {
+      vrGalleryRig.setActive(true, camTf);
+      vrSystem.showToast('🎯 Тир VR: целься головой, RT / A — выстрел, B — выход!', 'gold');
+    }
 
     ui.updateGalleryHud(true, {
       timeLeft: galleryTimeLeft,
@@ -3816,11 +3995,19 @@ async function boot() {
         }
         const tag = streakBonus > 0 ? `СЕРИЯ ${galleryStreak}! +${gained}` : `+${gained}${mult > 1 ? ` ×${mult}` : ''}`;
         ui.flashGalleryHit(galleryAimX, galleryAimY, tag, false, t.kind === 'rooster' || streakBonus > 0);
+        if (vrSystem?.active) {
+          vrGalleryRig.flashHit(tag);
+          vrGamepad?.rumble?.(t.kind === 'rooster' || streakBonus > 0 ? 0.9 : 0.55, 95);
+        }
       }
       triggerHaptic(t.penalty ? [28, 22] : 12);
     } else {
       galleryStreak = 0;
       ui.flashGalleryHit(galleryAimX, galleryAimY, 'МИМО', false, false, true);
+      if (vrSystem?.active) {
+        vrGalleryRig.flashHit('МИМО');
+        vrGamepad?.rumble?.(0.28, 45);
+      }
     }
 
     ui.updateGalleryHud(true, {
@@ -3849,6 +4036,7 @@ async function boot() {
     galleryCameraKick = 0;
     galleryShakeT = 0;
     corkRifle.visible = false;
+    vrGalleryRig.setActive(false);
     farmWorld.setShootingGalleryActive(false, 1.0, false);
     ui.updateGalleryHud(false);
 
@@ -3970,6 +4158,12 @@ async function boot() {
       }
       const readyIdx = (ap.hives || []).findIndex((h) => h && h.ready);
       if (readyIdx >= 0) {
+        if (vrSystem?.active) {
+          vrApiaryRig.open(readyIdx);
+          sound.play('ui_menu_open', { volume: 0.72 });
+          vrSystem.showToast('🐝 Держи RT / A — успокой пчёл дымарём, потом тяни соты!', 'gold');
+          return;
+        }
         setCruiseState(false, false);
         playerCtrl?.setEnabled(false);
         ui.openApiaryMinigame(readyIdx, (hIdx, success) => {
@@ -4705,10 +4899,30 @@ async function boot() {
       const shakeX = galleryShakeT > 0 ? (Math.sin(performance.now() * 0.065) * 0.018 * (galleryShakeT / 0.32)) : 0;
       const kickPitch = Math.sin(galleryCameraKick * Math.PI) * 0.016;
       camera.position.set(camTf.x + shakeX, camTf.y, camTf.z);
-      camera.rotation.order = 'YXZ';
-      camera.rotation.y = camTf.yaw - galleryAimNdcX * 0.045;
-      camera.rotation.x = camTf.pitch + galleryAimNdcY * 0.035 + kickPitch;
-      camera.rotation.z = shakeX * 1.1;
+      if (vrSystem?.active) {
+        const gpGal = vrGamepad.poll(Math.min(0.10, realFrameDt));
+        if (gpGal) {
+          if (gpGal.justPressed.rt || gpGal.justPressed.a) fireGalleryShot(window.innerWidth * 0.5, window.innerHeight * 0.5);
+          if (gpGal.justPressed.b) exitShootingGallery(false);
+          const vrNdc = computeVRGalleryAimRayNdc(gpGal.handX, gpGal.handY);
+          corkRifle.rotation.y = -vrNdc.x * 0.55;
+          corkRifle.rotation.x = vrNdc.y * 0.45 + kickPitch;
+        }
+        const rifleWorld = new THREE.Vector3();
+        corkRifle.getWorldPosition(rifleWorld);
+        vrGalleryRig.update(dt, {
+          timeLeft: galleryTimeLeft,
+          score: galleryScore,
+          streak: galleryStreak,
+          rushMode: galleryTimeLeft <= 10,
+          rifleWorldPos: rifleWorld
+        });
+      } else {
+        camera.rotation.order = 'YXZ';
+        camera.rotation.y = camTf.yaw - galleryAimNdcX * 0.045;
+        camera.rotation.x = camTf.pitch + galleryAimNdcY * 0.035 + kickPitch;
+        camera.rotation.z = shakeX * 1.1;
+      }
       fpRig.updateCutArcIndicator(false);
 
       galleryTimeLeft -= dt;
@@ -4736,30 +4950,102 @@ async function boot() {
       const breath = Math.sin(performance.now() * 0.0022) * 0.008;
       const punchY = -Math.sin(drumKickPunch * Math.PI) * 0.018;
       camera.position.set(seat.x, seat.y + breath + punchY, seat.z);
-      camera.rotation.order = 'YXZ';
-      camera.rotation.y = seat.yaw;
-      camera.rotation.x = seat.pitch + punchY * 0.6;
-      camera.rotation.z = 0;
+      if (vrSystem?.active) {
+        vrDrumRig.setActive(true);
+        const gpDrum = vrGamepad.poll(Math.min(0.10, realFrameDt));
+        if (gpDrum) {
+          const strike = (piece, mag = 0.55) => {
+            hitDrum(piece);
+            vrDrumRig.triggerStrike(piece);
+            vrGamepad.rumble(mag, piece === 'kick' ? 110 : 65);
+          };
+          if (gpDrum.justPressed.b) {
+            vrDrumRig.setActive(false);
+            exitDrumKit();
+          } else {
+            if (gpDrum.justPressed.lt) strike('kick', 0.9);
+            if (gpDrum.justPressed.rt) strike('snare', 0.65);
+            if (gpDrum.justPressed.lb) strike('hat', 0.35);
+            if (gpDrum.justPressed.rb) strike('crash', 0.72);
+            if (gpDrum.justPressed.a) strike('tom', 0.62);
+            if (gpDrum.justPressed.x) strike('ride', 0.42);
+            if (gpDrum.justPressed.y) { strike('snare', 0.7); strike('crash', 0.8); }
+            if (gpDrum.swingTriggered) {
+              strike(mapDrumDirectionToPiece(gpDrum.handX, gpDrum.handY > 0.25), 0.68);
+            }
+          }
+        }
+        vrDrumRig.update(dt, { handX: gpDrum?.handX || 0 });
+      } else {
+        vrDrumRig.setActive(false);
+        camera.rotation.order = 'YXZ';
+        camera.rotation.y = seat.yaw;
+        camera.rotation.x = seat.pitch + punchY * 0.6;
+        camera.rotation.z = 0;
+      }
       fpRig.updateCutArcIndicator(false);
     } else if (fishing.isActive()) {
       const seat = farmWorld.getFishingSeatTransform(fishing.seatIndex);
-      const ev = fishing.update(dt, fishingHoldActive);
+      let vrHoldFishing = fishingHoldActive;
+      let gpFish = null;
+      if (vrSystem?.active) {
+        vrFishingRig.setActive(true);
+        gpFish = vrGamepad.poll(Math.min(0.10, realFrameDt));
+        if (gpFish) {
+          if (gpFish.justPressed.b) {
+            vrFishingRig.setActive(false);
+            exitFishing();
+          } else {
+            const wantAction = gpFish.justPressed.rt || gpFish.justPressed.a || (gpFish.swingTriggered && gpFish.handY > 0.22);
+            if (wantAction && fishing.phase !== 'reeling') {
+              const act = fishing.triggerAction();
+              if (act === 'cast') {
+                sound.play('harvest_pluck', { volume: 0.72 });
+                vrGamepad.rumble(0.35, 65);
+              } else if (act === 'hooked') {
+                sound.play('oven_ready', { volume: 0.85 });
+                vrGamepad.rumble(0.75, 110);
+              }
+            }
+            if (fishing.phase === 'reeling') {
+              vrHoldFishing = Boolean(fishingHoldActive || gpFish.buttons.rt || gpFish.buttons.a || gpFish.handY > 0.35);
+              if (vrHoldFishing) vrGamepad.rumble(0.28, 45);
+            }
+          }
+        }
+      }
+      const ev = fishing.update(dt, vrHoldFishing);
       const rodState = fishing.getRodState();
       farmWorld.setFishingSeatState(fishing.seatIndex, rodState);
 
-      // Живой уютный ракурс камеры сидящего на стуле рыбака с видом на озеро и удочку
       const wobble = fishing.phase === 'reeling' ? Math.sin(performance.now() * 0.022) * 0.035 : Math.sin(performance.now() * 0.002) * 0.015;
       camera.position.set(
         seat.x - Math.sin(seat.yaw) * 0.15,
         seat.y + 1.18 + wobble,
         seat.z - Math.cos(seat.yaw) * 0.15
       );
-      camera.lookAt(LAKE_ZONE.x - 1.5, 0.55 + wobble * 1.5, LAKE_ZONE.z - 1.5);
+      if (vrSystem?.active) {
+        const fishSnap = fishing.getHudSnapshot();
+        vrFishingRig.update(dt, {
+          fishingSnap: fishSnap,
+          isHolding: vrHoldFishing,
+          lakeAnchor: { x: LAKE_ZONE.x - 2.2, y: 0.08, z: LAKE_ZONE.z - 2.2 },
+          handX: gpFish?.handX || 0,
+          handY: gpFish?.handY || 0
+        });
+      } else {
+        vrFishingRig.setActive(false);
+        camera.lookAt(LAKE_ZONE.x - 1.5, 0.55 + wobble * 1.5, LAKE_ZONE.z - 1.5);
+      }
       fpRig.updateCutArcIndicator(false);
 
       if (ev) {
         if (ev.type === 'bite') {
           sound.play('oven_ready');
+          if (vrSystem?.active) {
+            vrGamepad?.rumble?.(0.85, 140);
+            vrSystem.showToast('🎣 КЛЮЁТ! Жми RT / A или дёрни стик ↑!', 'gold');
+          }
         } else if (ev.type === 'caught') {
           store.addCaughtFish(ev.species.id, ev.weightKg, ev.fishValue);
           if (coopSession?.connected) {
@@ -4768,9 +5054,14 @@ async function boot() {
           runAchievementCheck();
           persistFullSave();
           sound.play('order_complete');
+          if (vrSystem?.active) {
+            vrFishingRig.showCaughtFish(ev.species.id);
+            vrGamepad?.rumble?.(0.95, 180);
+          }
           ui.showToast(`Улов: ${ev.species.name} (${ev.weightKg} кг)! +${ev.fishValue} свежей рыбы`, 'gold');
         } else if (ev.type === 'escaped') {
           sound.play('ui_failure');
+          if (vrSystem?.active) vrGamepad?.rumble?.(0.4, 90);
         }
       }
       ui.updateFishingHud(fishing.getHudSnapshot(), store.state.fishInventory || 0);
@@ -4821,9 +5112,134 @@ async function boot() {
       if (swingCooldownTimer > 0) swingCooldownTimer = Math.max(0, swingCooldownTimer - rawDt);
       if (mowBufferTimer > 0) mowBufferTimer = Math.max(0, mowBufferTimer - rawDt);
 
+      let gpSnap = null;
+      if (vrSystem?.active) {
+        gpSnap = vrGamepad.poll(Math.min(0.10, realFrameDt));
+        vrSystem.setGamepadConnected(Boolean(gpSnap));
+        if (gpSnap) {
+          playerCtrl.vrMoveForward = vrSystem.menuOpen ? 0 : gpSnap.moveForward;
+          playerCtrl.vrMoveRight = vrSystem.menuOpen ? 0 : gpSnap.moveRight;
+
+          // Кнопки геймпада в VR
+          if (gpSnap.justPressed.b) vrSystem.setMenuOpen(!vrSystem.menuOpen);
+          if (gpSnap.justPressed.a) vrSystem.triggerHoveredMenuOrAction();
+          if (gpSnap.justPressed.y) {
+            vrSystem.recenter();
+            vrSystem.showToast('Камера отцентрирована', 'good');
+          }
+          if (gpSnap.justPressed.x) {
+            const msg = vrQuickBuyCheapestUpgrade();
+            if (msg) vrSystem.showToast(msg, 'gold');
+          }
+          if (gpSnap.justPressed.start) vrSystem.cycleMoveMode();
+          if (gpSnap.justPressed.dpadLeft) vrSystem.applySnapTurn(Math.PI / 6);   // +30° влево
+          if (gpSnap.justPressed.dpadRight) vrSystem.applySnapTurn(-Math.PI / 6); // -30° вправо
+          // LB короткое нажатие — смена инструмента (удержание LB с предметом крутит его на 360°!)
+          if (gpSnap.justReleased.lb && (gpSnap.prevLbHoldSec || 0) < 0.28 && !vrHands.isHoldingObject()) {
+            const owned = store.state.ownedTools || ['rusty_scythe'];
+            if (owned.length > 1) {
+              const curIdx = Math.max(0, owned.indexOf(store.state.equippedToolId));
+              const nextId = owned[(curIdx + 1) % owned.length];
+              selectToolById(nextId);
+              const tObj = getToolById(nextId);
+              vrSystem.showToast(`Инструмент: ${tObj?.name || nextId}`, 'gold');
+            }
+          }
+          vrSystem.setGamepadTeleportHold(gpSnap.buttons.lt);
+
+          // Прямое 3D-управление косой в руках правым стиком (если в руке нет VR-предмета)!
+          const holdingVrObj = vrHands.isHoldingObject();
+          const allowManualTool = !vrSystem.menuOpen && !heldBale && !holdingVrObj && !tool.isVehicle && screenState === 'playing';
+          fpRig.setVrManualToolPose({
+            active: allowManualTool && gpSnap.handActive,
+            handX: gpSnap.handX,
+            handY: gpSnap.handY,
+            swingSpeed: gpSnap.swingSpeed,
+            swingDir: gpSnap.swingDir
+          });
+
+          // Реальное кошение от взмаха правого стика (или силовой взмах R2)!
+          if (screenState === 'playing' && !vrSystem.menuOpen && !holdingVrObj) {
+            if (gpSnap.swingTriggered && allowManualTool && swingCooldownTimer <= 0) {
+              sound.playMowSwing(tool.id);
+              const feverActiveNow = comboCount >= 12;
+              executeMowCut(tool, feverActiveNow, {
+                handX: gpSnap.handX,
+                swingSpeed: gpSnap.swingSpeed,
+                swingDir: gpSnap.swingDir
+              });
+              swingCooldownTimer = Math.min(0.26, tool.swingCooldown * 0.65);
+            } else if ((gpSnap.justPressed.rt || (gpSnap.buttons.rt && tool.mode !== 'swing')) && swingCooldownTimer <= 0) {
+              tryMowNow(true);
+            }
+          }
+        } else {
+          playerCtrl.vrMoveForward = 0;
+          playerCtrl.vrMoveRight = 0;
+          fpRig.setVrManualToolPose({ active: false });
+          vrSystem.setGamepadTeleportHold(false);
+        }
+        if (vrObservatoryDome.active) {
+          if (gpSnap?.justPressed?.b) vrObservatoryDome.close();
+          vrObservatoryDome.update(Math.min(0.05, realFrameDt), {
+            zoomActive: Boolean(gpSnap?.buttons?.rt)
+          });
+        } else if (vrApiaryRig.active) {
+          if (vrApiaryPulseTimer > 0) vrApiaryPulseTimer = Math.max(0, vrApiaryPulseTimer - realFrameDt);
+          if (gpSnap?.justPressed?.b) vrApiaryRig.close();
+          const smoking = Boolean(gpSnap?.buttons?.rt || gpSnap?.buttons?.a || vrApiaryPulseTimer > 0);
+          const pullFrame = Boolean(gpSnap?.buttons?.rb || gpSnap?.buttons?.a || (gpSnap?.handY || 0) > 0.35 || vrApiaryPulseTimer > 0);
+          if ((vrApiaryRig.state.phase === 'smoke' && smoking) || (vrApiaryRig.state.phase === 'pull' && pullFrame)) {
+            vrGamepad?.rumble?.(0.24, 45);
+          }
+          vrApiaryRig.update(Math.min(0.05, realFrameDt), { smoking, pullFrame });
+        } else {
+          vrHands.update(Math.min(0.05, realFrameDt), {
+            gpSnap,
+            menuOpen: vrSystem.menuOpen,
+            playerPos: playerCtrl.position,
+            drumKitPos: HUB_STATIONS.barnDrumKit?.pos || null
+          });
+        }
+        vrWristHud.update(Math.min(0.05, realFrameDt), {
+          cameraPitch: playerCtrl.pitch,
+          playerYaw: playerCtrl.yaw,
+          playerPos: playerCtrl.position,
+          bakeryPos: HUB_STATIONS.bakery.pos,
+          snap: {
+            coins: Math.floor(store.state.coins || 0),
+            wheat: Math.floor(store.state.wheatInBackpack || 0),
+            cap: Math.floor(store.getCapacity()),
+            bakeryDist: Math.round(Math.hypot(playerCtrl.position.x - HUB_STATIONS.bakery.pos.x, playerCtrl.position.z - HUB_STATIONS.bakery.pos.z)),
+            fps: Math.round(fpsSmooth),
+            combo: comboCount || 0,
+            heldLabel: vrHands.getHeldLabel(),
+            toast: vrSystem._toastTimer > 0 ? vrSystem._toastText : ''
+          }
+        });
+        if (fpRig?.root) {
+          fpRig.root.visible = !heldBale && !vrHands.isHoldingObject() && !vrObservatoryDome.active && !vrApiaryRig.active;
+        }
+        const showCabin = Boolean(tool.isVehicle && !vrObservatoryDome.active && !vrApiaryRig.active && !vrSystem.menuOpen);
+        vrCabinRig.setActive(showCabin);
+        if (showCabin) {
+          const bSize = tool.baleSize || WHEAT_PER_TRACTOR_BALE;
+          vrCabinRig.update(Math.min(0.05, realFrameDt), {
+            speedRatio: moveState.speedRatio || 0,
+            throttle: gpSnap ? gpSnap.moveForward : (moveState.isMoving ? 0.75 : 0),
+            fillRatio: (vehicleBaleAccum[tool.id] || 0) / Math.max(1, bSize),
+            cruise: Boolean(playerCtrl.cruiseControl && tool.id === 'combine_harvester'),
+            vehicleName: tool.id === 'combine_harvester' ? 'КОЛОС-3000' : 'ПАХАРЬ',
+            onEngineRumble: (mag, dur) => vrGamepad?.rumble?.(mag, dur)
+          });
+        }
+      }
+
       if (screenState === 'playing') {
+        // Если подключён геймпад — отключаем пассивную автокосьбу, чтобы косить руками правым стиком / R2!
         const vrAutoMowReady = Boolean(
           vrSystem?.active &&
+          !gpSnap &&
           vrSystem.autoMow &&
           !vrSystem.menuOpen &&
           !heldBale &&
@@ -4831,7 +5247,7 @@ async function boot() {
           !store.isBackpackFull() &&
           Math.hypot(playerCtrl.position.x, playerCtrl.position.z) > HUB_CLEAR_RADIUS - 2.0
         );
-        if (tool.mode === 'vehicle' && (moveState.isMoving || playerCtrl.isActionHeld)) {
+        if (tool.mode === 'vehicle' && (moveState.isMoving || playerCtrl.isActionHeld || gpSnap?.buttons?.rt)) {
           tryMowNow();
         } else if ((playerCtrl.isActionHeld || mowBufferTimer > 0 || vrAutoMowReady) && swingCooldownTimer <= 0) {
           tryMowNow(false);
@@ -5137,6 +5553,7 @@ async function boot() {
         vrSystem.update(Math.min(0.10, realFrameDt), {
           screenState,
           nearStation,
+          isMoving: moveState.isMoving,
           hudSnapshot: {
             coins: Math.floor(store.state.coins || 0),
             wheat: Math.floor(store.state.wheatInBackpack || 0),
