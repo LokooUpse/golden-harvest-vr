@@ -11,7 +11,7 @@ const vrSrc = readFileSync(path.join(root, 'js/systems/CardboardVRSystem.js'), '
   .replace(/from\s+['"]three['"]/g, `from '${coreDataUrl}'`);
 const vrMod = await import(`data:text/javascript;base64,${Buffer.from(vrSrc).toString('base64')}`);
 
-const { computeGyroEuler, normalizeAngleDelta, computeEyeViewports, computeNextVrDpr, CardboardVRSystem, IPD_PRESETS_MM, LENS_FIT_PRESETS, VR_STATION_LABELS } = vrMod;
+const { computeGyroEuler, normalizeAngleDelta, computeEyeViewports, computeNextVrDpr, stabilizeGyroStep, CardboardVRSystem, IPD_PRESETS_MM, LENS_FIT_PRESETS, VR_STATION_LABELS } = vrMod;
 
 // 1. Проверка констант
 assert.deepEqual(IPD_PRESETS_MM, [35, 55, 0], 'IPD presets should be 35/55/0 mm');
@@ -107,4 +107,21 @@ assert.equal(mockScene.updateMatrixWorldCalls, 1, 'scene.updateMatrixWorld shoul
 assert.deepEqual(seenAutoUpdate, [false, false], 'matrixWorldAutoUpdate must be false during both eye renders');
 assert.equal(mockScene.matrixWorldAutoUpdate, true, 'matrixWorldAutoUpdate must be restored after renderStereo');
 
-console.log('ALL VR UNIT TESTS PASSED (8/8)!');
+// 9. Анти-тряска гироскопа: мёртвая зона гасит мелкий шум (<0.008 рад), обнуляет roll, но быстро реагирует на крупный поворот
+const sm = { yaw: 0, pitch: 0, roll: 0.4 };
+stabilizeGyroStep({ yaw: 0.004, pitch: -0.003, roll: 0.25 }, sm, 0.033);
+assert.equal(sm.yaw, 0, 'Tiny gyro tremor inside deadzone must be ignored');
+assert.equal(sm.pitch, 0, 'Tiny pitch tremor inside deadzone must be ignored');
+assert.equal(sm.roll, 0, 'VR roll must be locked to 0 to eliminate horizon shake');
+
+stabilizeGyroStep({ yaw: 0.6, pitch: 0.0, roll: 0.1 }, sm, 0.033);
+assert.ok(sm.yaw > 0.15, `Large intentional head turn should move smoothly and responsively, got ${sm.yaw}`);
+
+// 10. Переключение режима ходьбы (телепорт по умолчанию <-> пешком)
+assert.equal(vrSys.moveMode, 'teleport', 'Default VR moveMode should be teleport');
+assert.equal(vrSys.cycleMoveMode(), 'Пешком');
+assert.equal(vrSys.moveMode, 'walk');
+assert.equal(vrSys.cycleMoveMode(), 'Телепорт');
+assert.equal(vrSys.moveMode, 'teleport');
+
+console.log('ALL VR UNIT TESTS PASSED (10/10)!');

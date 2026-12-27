@@ -605,6 +605,7 @@ export class WheatField {
     const chunkRecords = new Map();
     const buildLodInstMesh = (indices, mat, sphere) => {
       const lodMesh = new THREE.InstancedMesh(this.lodGeometry, mat, indices.length);
+      lodMesh.userData.fullCount = indices.length;
       lodMesh.castShadow = false;
       lodMesh.receiveShadow = false;
       lodMesh.frustumCulled = true;
@@ -1354,18 +1355,27 @@ export class WheatField {
 
   setVrLodMode(active) {
     this._vrLodMode = Boolean(active);
-    const farDist = this._vrLodMode ? 18 : this._baseFarDist;
-    const detailDist = this._vrLodMode ? 16 : this._baseDetailDist;
+    // В VR: ближний круг 9м — полная детализация, 9..46м — лёгкий 18-треуг. LOD (55% плотности), >46м — скрыто
+    const farDist = this._vrLodMode ? 9 : this._baseFarDist;
+    const detailDist = this._vrLodMode ? 7.5 : this._baseDetailDist;
     this._lodEnterFarSq = farDist * farDist;
     this._lodEnterDetailSq = detailDist * detailDist;
-    if (!this._vrLodMode) {
-      for (let c = 0; c < this.chunks.length; c++) {
-        const ch = this.chunks[c];
-        if (ch.isCulled) {
-          ch.isCulled = false;
-          for (let j = 0; j < ch.lodMeshes.length; j++) ch.lodMeshes[j].visible = ch.isFar;
-          for (let j = 0; j < ch.detailMeshes.length; j++) ch.detailMeshes[j].visible = !ch.isFar;
-        }
+    for (let c = 0; c < this.chunks.length; c++) {
+      const ch = this.chunks[c];
+      for (let j = 0; j < ch.lodMeshes.length; j++) {
+        const lm = ch.lodMeshes[j];
+        const full = lm.userData?.fullCount ?? lm.count;
+        lm.count = this._vrLodMode ? Math.max(1, Math.round(full * 0.55)) : full;
+      }
+      if (!this._vrLodMode && ch.isCulled) {
+        ch.isCulled = false;
+        for (let j = 0; j < ch.lodMeshes.length; j++) ch.lodMeshes[j].visible = ch.isFar;
+        for (let j = 0; j < ch.detailMeshes.length; j++) ch.detailMeshes[j].visible = !ch.isFar;
+      }
+    }
+    if (this.flowerMeshes) {
+      for (let i = 0; i < this.flowerMeshes.length; i++) {
+        if (this.flowerMeshes[i]) this.flowerMeshes[i].visible = !this._vrLodMode;
       }
     }
   }
@@ -1388,7 +1398,7 @@ export class WheatField {
       const edgeDistSq = ex * ex + ez * ez;
 
       if (this._vrLodMode) {
-        const cullThreshSq = ch.isCulled ? (72 * 72) : (76 * 76);
+        const cullThreshSq = ch.isCulled ? (42 * 42) : (46 * 46);
         const shouldBeCulled = edgeDistSq > cullThreshSq;
         if (shouldBeCulled !== ch.isCulled) {
           ch.isCulled = shouldBeCulled;

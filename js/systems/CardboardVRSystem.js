@@ -80,6 +80,40 @@ export function normalizeAngleDelta(delta) {
 }
 
 /**
+ * Анти-тряска гироскопа (One-Euro адаптивный фильтр + мёртвая зона):
+ * - Игнорирует микродрожание датчика < 0.008 рад (~0.46°)
+ * - При медленном прицеливании сильно сглаживает (rate ~4.2), чтобы прицел стоял как вкопанный
+ * - При быстром повороте головы мгновенно ускоряется (до rate ~14.5) без задержки
+ * - Обнуляет roll (горизонт никогда не трясётся)
+ */
+export function stabilizeGyroStep(raw, smoothed, dt) {
+  const safeDt = Math.max(0.004, Math.min(0.05, dt || 0.016));
+  const dy = normalizeAngleDelta(raw.yaw - smoothed.yaw);
+  const dp = raw.pitch - smoothed.pitch;
+  const mag = Math.hypot(dy, dp);
+
+  // Мёртвая зона против высокочастотного шума дешёвого MEMS-гироскопа
+  const deadzone = 0.008;
+  if (mag < deadzone) {
+    smoothed.roll = 0;
+    return smoothed;
+  }
+
+  // Скорость движения головы (рад/с) -> адаптивная частота среза
+  const speed = mag / safeDt;
+  const tSpeed = Math.max(0, Math.min(1, (speed - 0.22) / 1.15));
+  const rate = 4.2 + tSpeed * 10.3; // 4.2 в покое -> 14.5 при быстром повороте
+  const alpha = Math.min(1, 1 - Math.exp(-rate * safeDt));
+
+  // Вычитаем границу мёртвой зоны плавно (без рывка)
+  const scale = (mag - deadzone) / mag;
+  smoothed.yaw += dy * scale * alpha;
+  smoothed.pitch += dp * scale * alpha;
+  smoothed.roll = 0;
+  return smoothed;
+}
+
+/**
  * Вычисляет квадратные вьюпорты левого и правого глаза, сдвинутые к центру экрана
  * так, чтобы их центры совпадали с линзами дешёвых VR-очков на широких экранах 20:9.
  */
@@ -168,14 +202,20 @@ export class CardboardVRSystem {
     this.cb = callbacks;
 
     this.active = false;
+    this.moveMode = 'teleport'; // 'teleport' | 'walk' (по умолчанию удобный телепорт!)
     this.autoWalk = false;
     this.autoMow = true;
     this.menuOpen = false;
     this.lensFitIndex = 0; // 0 = Узко (60мм) — лучше всего сводится на 20:9 смартфонах
     this.ipdIndex = 0;     // 0 = 35мм (мягкое 3D без двоения)
-    this.sharpnessHigh = false; // false = Авто 30 FPS (1.05..1.48), true = Макс (до 1.75)
-    this._vrAdaptiveDpr = 1.25;
+    this.sharpnessHigh = false; // false = Баланс 30 FPS (1.15..1.55), true = Макс (до 1.95)
+    this._vrAdaptiveDpr = 1.35;
     this._vrDprState = { lowAccum: 0, highAccum: 0 };
+    this._gazeGraceTimer = 0;
+    this._tpAnchor = new THREE.Vector3();
+    this._tpHasAnchor = false;
+    this._tpTimer = 0;
+    this._tpDash = null;
 
     this.stereoCamera = new THREE.StereoCamera();
     this.stereoCamera.aspect = 1.0; // Квадратные вьюпорты 1:1
@@ -258,9 +298,27 @@ export class CardboardVRSystem {
 
   getTargetDpr() {
     const devPr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
-    const cap = this.sharpnessHigh ? 1.75 : 1.48;
-    const target = this.sharpnessHigh ? Math.max(this._vrAdaptiveDpr, 1.45) : this._vrAdaptiveDpr;
-    return Math.min(devPr, cap, Math.max(1.05, target));
+    const cap = this.sharpnessHigh ? 1.95 : 1.55;
+    const target = this.sharpnessHigh ? Math.max(this._vrAdaptiveDpr, 1.65) : this._vrAdaptiveDpr;
+    return Math.min(devPr, cap, Math.max(1.15, target));
+  }
+
+  cycleMoveMode() {
+    this.moveMode = this.moveMode === 'teleport' ? 'walk' : 'teleport';
+    this.autoWalk = false;
+    this._tpTimer = 0;
+    this._tpHasAnchor = false;
+    if (this._tpMarkerGroup) this._tpMarkerGroup.visible = false;
+    const label = this.moveMode === 'teleport' ? 'Телепорт' : 'Пешком';
+    this.showToast(`Ходьба: ${label}`, 'gold');
+    this._setDebugPill(`Ходьба: ${label} · Линзы: ${this.getLensPreset().label}`, 3000);
+    if (typeof document !== 'undefined') {
+      const btn = document.getElementById('btn-vr-move');
+      if (btn) btn.textContent = `Ходьба: ${label}`;
+    }
+    this._redrawMenuAtlas();
+    this._lastHudKey = '';
+    return label;
   }
 
   cycleLensFit() {
@@ -311,10 +369,10 @@ export class CardboardVRSystem {
     this._vrRigGroup.visible = false;
     this.camera.add(this._vrRigGroup);
 
-    // 1. Чёткий 3D-HUD (1024x256, на комфортной глубине z=-3.4м — без двоения!)
+    // 1. Крупный сверхчитаемый 3D-HUD (1024x336, крупный 2.70x0.88м на z=-2.75м)
     this._hudCanvas = document.createElement('canvas');
     this._hudCanvas.width = 1024;
-    this._hudCanvas.height = 256;
+    this._hudCanvas.height = 336;
     this._hudCtx = this._hudCanvas.getContext('2d');
     this._hudTex = new THREE.CanvasTexture(this._hudCanvas);
     this._hudTex.colorSpace = THREE.SRGBColorSpace;
@@ -323,7 +381,7 @@ export class CardboardVRSystem {
     this._hudTex.generateMipmaps = false;
 
     this._hudMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.15, 0.54),
+      new THREE.PlaneGeometry(2.70, 0.88),
       new THREE.MeshBasicMaterial({
         map: this._hudTex,
         transparent: true,
@@ -331,10 +389,35 @@ export class CardboardVRSystem {
         depthWrite: false
       })
     );
-    this._hudMesh.position.set(0, 0.92, -3.4);
-    this._hudMesh.rotation.x = 0.14;
+    this._hudMesh.position.set(0, 0.82, -2.75);
+    this._hudMesh.rotation.x = 0.16;
     this._hudMesh.renderOrder = 950;
     this._vrRigGroup.add(this._hudMesh);
+
+    // 1b. 3D-маркер телепортации (яркое кольцо + заполняемый диск + луч на земле)
+    this._tpMarkerGroup = new THREE.Group();
+    this._tpMarkerGroup.visible = false;
+    const outerRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.46, 0.64, 28),
+      new THREE.MeshBasicMaterial({ color: 0x4df3ff, side: THREE.DoubleSide, transparent: true, opacity: 0.95, depthWrite: false })
+    );
+    outerRing.rotation.x = -Math.PI * 0.5;
+    outerRing.position.y = 0.08;
+    const fillDisc = new THREE.Mesh(
+      new THREE.CircleGeometry(0.45, 24),
+      new THREE.MeshBasicMaterial({ color: 0xffe066, side: THREE.DoubleSide, transparent: true, opacity: 0.72, depthWrite: false })
+    );
+    fillDisc.rotation.x = -Math.PI * 0.5;
+    fillDisc.position.y = 0.09;
+    fillDisc.scale.set(0.05, 0.05, 1);
+    const beam = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.08, 0.24, 2.2, 12, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0x4df3ff, side: THREE.DoubleSide, transparent: true, opacity: 0.28, depthWrite: false })
+    );
+    beam.position.y = 1.15;
+    this._tpMarkerGroup.add(outerRing, fillDisc, beam);
+    this._tpFillDisc = fillDisc;
+    this.scene.add(this._tpMarkerGroup);
 
     // 2. Чёткий Gaze-прицел (128x128 на глубине z=-3.2м — идеально в фокусе!)
     this._reticleCanvas = document.createElement('canvas');
@@ -372,7 +455,7 @@ export class CardboardVRSystem {
     this._actionBtnTex.generateMipmaps = false;
 
     this._actionBtnMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.15, 0.29),
+      new THREE.PlaneGeometry(1.80, 0.48),
       new THREE.MeshBasicMaterial({
         map: this._actionBtnTex,
         transparent: true,
@@ -400,8 +483,8 @@ export class CardboardVRSystem {
     this._menuTex.magFilter = THREE.LinearFilter;
     this._menuTex.generateMipmaps = false;
 
-    const menuW = 2.65;
-    const menuH = 1.32;
+    const menuW = 3.15;
+    const menuH = 1.68;
     const menuPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(menuW, menuH),
       new THREE.MeshBasicMaterial({
@@ -417,13 +500,11 @@ export class CardboardVRSystem {
     const defs = [
       {
         id: 'walk',
-        getLabel: () => (this.autoWalk ? 'ХОДЬБА: ВКЛ' : 'ХОДЬБА: СТОП'),
-        getSub: () => 'Идти вперёд',
-        getAccent: () => (this.autoWalk ? '#4caf50' : '#d99b38'),
+        getLabel: () => (this.moveMode === 'teleport' ? 'ТЕЛЕПОРТ' : 'ПЕШКОМ'),
+        getSub: () => 'Режим ходьбы',
+        getAccent: () => (this.moveMode === 'teleport' ? '#26c6da' : '#4caf50'),
         onTrigger: () => {
-          this.autoWalk = !this.autoWalk;
-          this.showToast(this.autoWalk ? 'Автоходьба включена' : 'Остановка', this.autoWalk ? 'good' : 'info');
-          this.setMenuOpen(false);
+          this.cycleMoveMode();
         }
       },
       {
@@ -554,15 +635,15 @@ export class CardboardVRSystem {
       this._roundRect(ctx, x + 20, y + 18, bw - 40, 12, 6);
       ctx.fill();
 
-      ctx.fillStyle = '#fff9eb';
-      ctx.font = 'bold 28px sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 40px sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(b.getLabel(), x + bw * 0.5, y + bh * 0.48, bw - 26);
+      ctx.fillText(b.getLabel(), x + bw * 0.5, y + bh * 0.46, bw - 20);
 
-      ctx.fillStyle = '#dfd2b8';
-      ctx.font = '21px sans-serif';
-      ctx.fillText(b.getSub(), x + bw * 0.5, y + bh * 0.75, bw - 26);
+      ctx.fillStyle = '#f2e6cc';
+      ctx.font = 'bold 26px sans-serif';
+      ctx.fillText(b.getSub(), x + bw * 0.5, y + bh * 0.77, bw - 20);
     }
 
     this._menuTex.needsUpdate = true;
@@ -584,15 +665,15 @@ export class CardboardVRSystem {
     this._roundRect(ctx, 8, 8, w - 16, h - 16, 26);
     ctx.stroke();
 
-    ctx.fillStyle = '#fff9eb';
-    ctx.font = 'bold 30px sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 46px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(label || 'Взаимодействие', w * 0.5, h * 0.42, w - 40);
+    ctx.fillText(label || 'Действие', w * 0.5, h * 0.42, w - 28);
 
-    ctx.fillStyle = '#ffd573';
-    ctx.font = '21px sans-serif';
-    ctx.fillText('Смотри сюда для действия', w * 0.5, h * 0.76, w - 40);
+    ctx.fillStyle = '#ffe066';
+    ctx.font = 'bold 28px sans-serif';
+    ctx.fillText('Удержи взгляд', w * 0.5, h * 0.78, w - 28);
 
     this._actionBtnTex.needsUpdate = true;
   }
@@ -642,11 +723,10 @@ export class CardboardVRSystem {
       snap.coins,
       snap.wheat,
       snap.cap,
-      snap.clearedText,
       snap.bakeryDist,
       snap.fps ?? '',
+      this.moveMode,
       this.autoWalk ? 1 : 0,
-      this.autoMow ? 1 : 0,
       this._toastTimer > 0 ? this._toastText : '',
       this._gazeLabel
     ].join('|');
@@ -658,75 +738,68 @@ export class CardboardVRSystem {
     const h = this._hudCanvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    ctx.fillStyle = 'rgba(18, 14, 10, 0.84)';
-    this._roundRect(ctx, 10, 10, w - 20, h - 20, 28);
+    ctx.fillStyle = 'rgba(12, 10, 8, 0.90)';
+    this._roundRect(ctx, 10, 10, w - 20, h - 20, 34);
     ctx.fill();
-    ctx.lineWidth = 4;
-    ctx.strokeStyle = 'rgba(244, 198, 92, 0.75)';
-    this._roundRect(ctx, 10, 10, w - 20, h - 20, 28);
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = 'rgba(255, 218, 110, 0.88)';
+    this._roundRect(ctx, 10, 10, w - 20, h - 20, 34);
     ctx.stroke();
 
-    // Крупная верхняя строка — легко читается даже в дешёвых линзах
+    // Верхняя строка: ГИГАНТСКИЙ высококонтрастный шрифт (62px)
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.font = 'bold 38px sans-serif';
+    ctx.font = 'bold 62px sans-serif';
     ctx.fillStyle = '#ffe066';
-    ctx.fillText(`Монеты: ${snap.coins}`, 34, 70);
+    ctx.fillText(`${snap.coins} М`, 36, 98, 290);
 
-    // Полоса рюкзака
-    const barX = 340;
-    const barY = 48;
-    const barW = 240;
-    const barH = 44;
-    ctx.fillStyle = 'rgba(255,255,255,0.18)';
-    this._roundRect(ctx, barX, barY, barW, barH, 14);
+    // Большая полоса рюкзака
+    const barX = 345;
+    const barY = 58;
+    const barW = 340;
+    const barH = 80;
+    ctx.fillStyle = 'rgba(255,255,255,0.20)';
+    this._roundRect(ctx, barX, barY, barW, barH, 22);
     ctx.fill();
     const fillRatio = Math.max(0, Math.min(1, snap.cap > 0 ? snap.wheat / snap.cap : 0));
-    ctx.fillStyle = fillRatio >= 0.99 ? '#ff7043' : '#f5be41';
+    ctx.fillStyle = fillRatio >= 0.99 ? '#ff6b3d' : '#f5be41';
     if (fillRatio > 0.01) {
-      this._roundRect(ctx, barX, barY, Math.max(20, barW * fillRatio), barH, 14);
+      this._roundRect(ctx, barX, barY, Math.max(28, barW * fillRatio), barH, 22);
       ctx.fill();
     }
     ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 28px sans-serif';
+    ctx.font = 'bold 46px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(`${snap.wheat} / ${snap.cap}`, barX + barW * 0.5, barY + barH * 0.5 + 1);
+    ctx.fillText(`${snap.wheat}/${snap.cap}`, barX + barW * 0.5, barY + barH * 0.5 + 2);
 
+    // FPS справа
     ctx.textAlign = 'right';
-    ctx.font = 'bold 32px sans-serif';
+    ctx.font = 'bold 58px sans-serif';
     const fpsVal = Number.isFinite(snap.fps) ? snap.fps : null;
-    const fpsStr = fpsVal !== null ? ` · ${fpsVal} FPS` : '';
-    ctx.fillStyle = fpsVal !== null && fpsVal < 24 ? '#ff8a80' : '#b9f6ca';
-    ctx.fillText(`Поле ${snap.clearedText} · ${snap.bakeryDist}м${fpsStr}`, w - 34, 70);
+    ctx.fillStyle = fpsVal !== null && fpsVal < 24 ? '#ff8a80' : '#9ef5a8';
+    ctx.fillText(fpsVal !== null ? `${fpsVal} FPS` : 'VR', w - 36, 98);
 
-    // Вторая строка: статусы и уведомление
-    ctx.fillStyle = this.autoWalk ? '#2e7d32' : '#5d4037';
-    this._roundRect(ctx, 34, 142, 168, 66, 18);
+    // Нижняя строка: режим ходьбы + короткая крупная подсказка
+    const isTp = this.moveMode === 'teleport';
+    ctx.fillStyle = isTp ? '#00838f' : (this.autoWalk ? '#2e7d32' : '#5d4037');
+    this._roundRect(ctx, 36, 184, 290, 104, 26);
     ctx.fill();
     ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 30px sans-serif';
+    ctx.font = 'bold 44px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(this.autoWalk ? 'ИДУ' : 'СТОП', 118, 175);
-
-    ctx.fillStyle = this.autoMow ? '#b27b14' : '#4a4a4a';
-    this._roundRect(ctx, 218, 142, 198, 66, 18);
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 26px sans-serif';
-    ctx.fillText(this.autoMow ? 'АВТОКОСЬБА' : 'КОСЬБА ВЫКЛ', 317, 175);
+    ctx.fillText(isTp ? 'ТЕЛЕПОРТ' : (this.autoWalk ? 'ИДУ' : 'СТОП'), 181, 238);
 
     ctx.textAlign = 'left';
-    ctx.font = 'bold 28px sans-serif';
+    ctx.font = 'bold 46px sans-serif';
     if (this._toastTimer > 0 && this._toastText) {
       ctx.fillStyle = this._toastColor;
-      ctx.fillText(this._toastText, 438, 175, w - 472);
+      ctx.fillText(this._toastText, 355, 238, w - 390);
     } else if (this._gazeLabel) {
       ctx.fillStyle = '#ffe066';
-      ctx.fillText(this._gazeLabel, 438, 175, w - 472);
+      ctx.fillText(this._gazeLabel, 355, 238, w - 390);
     } else {
-      ctx.fillStyle = '#e0d3ba';
-      ctx.font = '26px sans-serif';
-      ctx.fillText('Вниз: идти · Вверх: 3D-меню', 438, 175, w - 472);
+      ctx.fillStyle = '#f5ebd6';
+      ctx.fillText(`Пекарня: ${snap.bakeryDist}м`, 355, 238, w - 390);
     }
 
     this._hudTex.needsUpdate = true;
@@ -758,14 +831,18 @@ export class CardboardVRSystem {
       this._savedFocus = this.camera.focus || 10;
       this._savedAspect = this.camera.aspect || 1.77;
       this._savedFar = this.camera.far || 420;
-      this._vrAdaptiveDpr = 1.25;
+      this._vrAdaptiveDpr = 1.35;
       this._vrDprState = { lowAccum: 0, highAccum: 0 };
+      this._tpTimer = 0;
+      this._tpHasAnchor = false;
+      this._tpDash = null;
+      this._gazeGraceTimer = 0;
 
-      // Оптимальные параметры камеры для квадратных Cardboard-линз + дальность 155м под туман
+      // Оптимальные параметры камеры для квадратных Cardboard-линз (far=360 сохраняет купол неба r=320м!)
       this.camera.fov = 76;
       this.camera.focus = 4.0;
       this.camera.aspect = 1.0;
-      this.camera.far = 155;
+      this.camera.far = 360;
       this.camera.updateProjectionMatrix();
 
       this.active = true;
@@ -883,6 +960,7 @@ export class CardboardVRSystem {
     if (this._vrRigGroup) this._vrRigGroup.visible = false;
     if (this._menuGroup) this._menuGroup.visible = false;
     if (this._actionBtnGroup) this._actionBtnGroup.visible = false;
+    if (this._tpMarkerGroup) this._tpMarkerGroup.visible = false;
     document.body?.classList?.remove('vr-active');
 
     try {
@@ -964,18 +1042,26 @@ export class CardboardVRSystem {
     }
 
     if (this.gyroAvailable && this._gyroInitialized && this.playerCtrl) {
-      const alpha = Math.min(1, dt * 18);
-      this._smoothedGyro.yaw += normalizeAngleDelta(this._rawGyro.yaw - this._smoothedGyro.yaw) * alpha;
-      this._smoothedGyro.pitch += (this._rawGyro.pitch - this._smoothedGyro.pitch) * alpha;
-      this._smoothedGyro.roll += (this._rawGyro.roll - this._smoothedGyro.roll) * alpha;
-
+      stabilizeGyroStep(this._rawGyro, this._smoothedGyro, dt);
       this.playerCtrl.yaw = this._smoothedGyro.yaw + this._yawOffset;
       this.playerCtrl.pitch = this._smoothedGyro.pitch;
-      this.playerCtrl.vrRoll = this._smoothedGyro.roll * 0.65;
+      this.playerCtrl.vrRoll = 0;
+    }
+
+    // Плавный короткий рывок телепортации (0.14с — без резкого «прыжка» и без укачивания)
+    if (this._tpDash && this.playerCtrl) {
+      this._tpDash.t = Math.min(1, this._tpDash.t + dt / 0.14);
+      const ease = 1 - (1 - this._tpDash.t) * (1 - this._tpDash.t);
+      const nx = this._tpDash.sx + (this._tpDash.tx - this._tpDash.sx) * ease;
+      const nz = this._tpDash.sz + (this._tpDash.tz - this._tpDash.sz) * ease;
+      this.cb.onTeleportTo?.(nx, nz);
+      if (this._tpDash.t >= 1) {
+        this._tpDash = null;
+      }
     }
 
     if (this.playerCtrl) {
-      this.playerCtrl.vrWalkForward = this.autoWalk && !this.menuOpen && screenState === 'playing';
+      this.playerCtrl.vrWalkForward = this.moveMode === 'walk' && this.autoWalk && !this.menuOpen && screenState === 'playing';
     }
 
     const pitch = this.playerCtrl ? this.playerCtrl.pitch : 0;
@@ -1035,6 +1121,10 @@ export class CardboardVRSystem {
     if (hitBtnId) {
       this._lookDownTimer = 0;
       this._lookUpTimer = 0;
+      this._tpTimer = 0;
+      this._tpHasAnchor = false;
+      if (this._tpMarkerGroup) this._tpMarkerGroup.visible = false;
+      this._gazeGraceTimer = 0.22;
       if (this._gazeTargetId !== hitBtnId) {
         this._gazeTargetId = hitBtnId;
         this._gazeProgress = 0;
@@ -1048,6 +1138,7 @@ export class CardboardVRSystem {
       if (this._gazeProgress >= 1) {
         this._gazeProgress = 0;
         this._gazeTargetId = null;
+        this._gazeGraceTimer = 0;
         this._gazeCooldown = 0.55;
         this.sound?.play?.('ui_btn', { volume: 0.7 });
         if (hitBtnId === 'context_interact') {
@@ -1058,6 +1149,11 @@ export class CardboardVRSystem {
           btn?.onTrigger?.();
         }
       }
+    } else if (this._gazeTargetId && this._gazeGraceTimer > 0) {
+      // «Прилипание» прицела: краткий микросдвиг головы не сбрасывает прогресс кнопки
+      this._gazeGraceTimer = Math.max(0, this._gazeGraceTimer - dt);
+      activeProgress = this._gazeProgress;
+      activeLabel = this._gazeTargetId === 'context_interact' ? this._nearLabel : 'Выбор...';
     } else {
       if (this._gazeTargetId === 'context_interact') {
         this._drawActionButton(this._nearLabel, false);
@@ -1065,23 +1161,72 @@ export class CardboardVRSystem {
       this._gazeTargetId = null;
       this._gazeProgress = 0;
 
-      if (!this.menuOpen && screenState === 'playing' && pitch < -0.56 && this._gazeCooldown <= 0) {
-        if (!this._lookDownLocked) {
-          this._lookDownTimer += dt;
-          activeProgress = Math.min(1, this._lookDownTimer / 0.65);
-          activeLabel = this.autoWalk ? 'Остановка...' : 'Начать ходьбу...';
-          if (this._lookDownTimer >= 0.65) {
-            this._lookDownTimer = 0;
-            this._lookDownLocked = true;
-            this._gazeCooldown = 0.45;
-            this.autoWalk = !this.autoWalk;
-            this.sound?.play?.('slot_tick', { volume: 0.8 });
-            this.showToast(this.autoWalk ? 'Ходьба: ВКЛ' : 'Ходьба: СТОП', this.autoWalk ? 'good' : 'info');
+      if (this.moveMode === 'teleport' && !this.menuOpen && screenState === 'playing' && !this._tpDash && this._gazeCooldown <= 0 && pitch < -0.16 && pitch > -1.08 && this.playerCtrl) {
+        // Режим ТЕЛЕПОРТА: точка на земле по взгляду (2.2м..15м)
+        const eyeH = Math.max(1.2, this.camera.position.y);
+        const rawDist = eyeH / Math.max(0.16, Math.tan(-pitch));
+        const dist = Math.max(2.2, Math.min(15.0, rawDist));
+        const yaw = this.playerCtrl.yaw;
+        const gx = this.playerCtrl.position.x - Math.sin(yaw) * dist;
+        const gz = this.playerCtrl.position.z - Math.cos(yaw) * dist;
+
+        if (!this._tpHasAnchor || Math.hypot(gx - this._tpAnchor.x, gz - this._tpAnchor.z) > 1.45) {
+          this._tpAnchor.set(gx, 0, gz);
+          this._tpHasAnchor = true;
+          this._tpTimer = 0;
+        } else {
+          this._tpTimer += dt;
+        }
+
+        const tpProg = Math.min(1, this._tpTimer / 0.80);
+        if (this._tpMarkerGroup) {
+          this._tpMarkerGroup.visible = true;
+          this._tpMarkerGroup.position.set(this._tpAnchor.x, 0.04, this._tpAnchor.z);
+          if (this._tpFillDisc) {
+            const s = 0.08 + tpProg * 0.92;
+            this._tpFillDisc.scale.set(s, s, 1);
           }
         }
+        activeProgress = tpProg;
+        activeLabel = 'Телепорт...';
+
+        if (this._tpTimer >= 0.80) {
+          this._tpTimer = 0;
+          this._tpHasAnchor = false;
+          this._gazeCooldown = 0.45;
+          if (this._tpMarkerGroup) this._tpMarkerGroup.visible = false;
+          this._tpDash = {
+            sx: this.playerCtrl.position.x,
+            sz: this.playerCtrl.position.z,
+            tx: this._tpAnchor.x,
+            tz: this._tpAnchor.z,
+            t: 0
+          };
+          this.sound?.play?.('slot_tick', { volume: 0.75 });
+        }
       } else {
-        this._lookDownTimer = 0;
-        if (pitch > -0.42) this._lookDownLocked = false;
+        this._tpTimer = 0;
+        this._tpHasAnchor = false;
+        if (this._tpMarkerGroup) this._tpMarkerGroup.visible = false;
+
+        if (this.moveMode === 'walk' && !this.menuOpen && screenState === 'playing' && pitch < -0.56 && this._gazeCooldown <= 0) {
+          if (!this._lookDownLocked) {
+            this._lookDownTimer += dt;
+            activeProgress = Math.min(1, this._lookDownTimer / 0.65);
+            activeLabel = this.autoWalk ? 'Остановка...' : 'Начать ходьбу...';
+            if (this._lookDownTimer >= 0.65) {
+              this._lookDownTimer = 0;
+              this._lookDownLocked = true;
+              this._gazeCooldown = 0.45;
+              this.autoWalk = !this.autoWalk;
+              this.sound?.play?.('slot_tick', { volume: 0.8 });
+              this.showToast(this.autoWalk ? 'Ходьба: ВКЛ' : 'Ходьба: СТОП', this.autoWalk ? 'good' : 'info');
+            }
+          }
+        } else {
+          this._lookDownTimer = 0;
+          if (pitch > -0.42) this._lookDownLocked = false;
+        }
       }
 
       if (screenState === 'playing' && pitch > 0.66 && this._gazeCooldown <= 0) {
@@ -1107,8 +1252,10 @@ export class CardboardVRSystem {
 
     if (hudSnapshot && Number.isFinite(hudSnapshot.fps)) {
       const next = computeNextVrDpr(this._vrAdaptiveDpr, hudSnapshot.fps, dt, this._vrDprState, {
-        minDpr: 1.05,
-        maxDpr: this.sharpnessHigh ? 1.75 : 1.48
+        minDpr: 1.15,
+        maxDpr: this.sharpnessHigh ? 1.95 : 1.55,
+        lowThresh: 28,
+        highThresh: 35
       });
       this._vrAdaptiveDpr = next.dpr;
       this._vrDprState.lowAccum = next.lowAccum;

@@ -368,8 +368,9 @@ export class PlayerController {
       _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
       _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
 
-      targetVx = (_forward.x * nf + _right.x * nr) * moveSpeed;
-      targetVz = (_forward.z * nf + _right.z * nr) * moveSpeed;
+      const effMoveSpeed = (this.vrActive && !isVehicle) ? moveSpeed * 0.45 : moveSpeed;
+      targetVx = (_forward.x * nf + _right.x * nr) * effMoveSpeed;
+      targetVz = (_forward.z * nf + _right.z * nr) * effMoveSpeed;
     }
 
     // Физика тяжёлой техники: ощутимый плавный разгон, выбег при торможении и инерция руля
@@ -412,7 +413,7 @@ export class PlayerController {
     if (this.vrActive) {
       this.camera.rotation.y = this.yaw;
       this.camera.rotation.x = Math.max(-1.28, Math.min(1.22, this.pitch));
-      this.camera.rotation.z = this.vrRoll || 0;
+      this.camera.rotation.z = 0;
     } else {
       this.camera.rotation.y = this._smoothYaw;
       this.camera.rotation.x = clampPitch(this.pitch + (shakeOn ? extraPitch : 0));

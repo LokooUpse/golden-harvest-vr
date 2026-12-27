@@ -171,7 +171,9 @@ export async function createRendererContext({
         backendId = 'webgl2';
         break;
       } else {
-        renderer = createLegacyWebGLRenderer(Boolean(antialias));
+        // На мобильном Legacy WebGL 4x MSAA съедает 40-60% GPU — отключаем ради стабильных 30+ FPS в VR
+        const legacyAa = isMobile ? false : Boolean(antialias);
+        renderer = createLegacyWebGLRenderer(legacyAa);
         backendId = 'legacy';
         break;
       }

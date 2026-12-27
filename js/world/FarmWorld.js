@@ -3137,11 +3137,7 @@ export class FarmWorld {
   }
 
   _updateFauna(dt, elapsed, playerPos) {
-    if (this._vrPerfMode) {
-      this._vrFaunaAccum += dt;
-      if (this._vrFaunaAccum < 0.066) return;
-      this._vrFaunaAccum = 0;
-    }
+    if (this._vrPerfMode) return;
     const px = playerPos ? playerPos.x : 0;
     const pz = playerPos ? playerPos.z : 0;
     const bfi = this._bfInstanced;
@@ -4527,6 +4523,9 @@ export class FarmWorld {
   setVrPerformanceMode(active) {
     this._vrPerfMode = Boolean(active);
     this._cullAccum = 99;
+    if (this._bfInstanced?.group) {
+      this._bfInstanced.group.visible = !this._vrPerfMode;
+    }
   }
 
   update(dt, elapsed, { isBaking = false, hopperFillRatio = 0, readyLoaves = 0, playerPos = null } = {}) {
@@ -4551,7 +4550,7 @@ export class FarmWorld {
         this._cullAccum = 0;
         const px = playerPos.x;
         const pz = playerPos.z;
-        const distMult = this._vrPerfMode ? 0.78 : 1.0;
+        const distMult = this._vrPerfMode ? 0.62 : 1.0;
         const distMultSq = distMult * distMult;
         const skipDayPointLights = this._vrPerfMode && (this._eveningLevel || 0) < 0.08;
         for (let i = 0; i < this._distanceCulledGroups.length; i++) {

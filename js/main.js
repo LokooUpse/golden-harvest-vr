@@ -97,7 +97,7 @@ if ('serviceWorker' in navigator) {
   if (isLocal) {
     navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => r.unregister())).catch(() => {});
   } else {
-    navigator.serviceWorker.register('./sw.js?v=4.9.5').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=4.9.7').catch(() => {});
   }
 }
 
@@ -2743,6 +2743,18 @@ async function boot() {
       onQuickBuyUpgrade: () => vrQuickBuyCheapestUpgrade(),
       onWarning: (msg) => ui.showToast(msg, 'warn'),
       onDprChanged: () => applyEffectivePixelRatio(settings),
+      onTeleportTo: (tx, tz) => {
+        if (!playerCtrl || !farmWorld) return false;
+        const tool = getToolById(store.state.equippedToolId);
+        const target = new THREE.Vector3(tx, playerCtrl.position.y, tz);
+        farmWorld.resolvePlayerCollision(target, tool.isVehicle ? 1.35 : 0.72);
+        const curFloorY = Math.max(0, playerCtrl.position.y - fpRig.getEyeHeight());
+        const floorY = farmWorld.getFloorHeightAt(target.x, target.z, tool.isVehicle, curFloorY);
+        playerCtrl.position.set(target.x, fpRig.getEyeHeight() + floorY, target.z);
+        playerCtrl.velX = 0;
+        playerCtrl.velZ = 0;
+        return true;
+      },
       onStateChanged: (isVr) => {
         const overlay = document.getElementById('vr-overlay');
         if (overlay) overlay.classList.toggle('hidden', !isVr);
@@ -2860,6 +2872,10 @@ async function boot() {
   document.getElementById('btn-vr-3d')?.addEventListener('click', (e) => {
     const label = vrSystem.cycleStereoDepth();
     if (e.currentTarget) e.currentTarget.textContent = `3D: ${label}`;
+  });
+  document.getElementById('btn-vr-move')?.addEventListener('click', (e) => {
+    const label = vrSystem.cycleMoveMode();
+    if (e.currentTarget) e.currentTarget.textContent = `Ходьба: ${label}`;
   });
 
   const _shadowSunDir = new THREE.Vector3(0.48, 0.72, 0.50).normalize();
@@ -4384,11 +4400,13 @@ async function boot() {
     if (vpNow.w !== lastViewportW || vpNow.h !== lastViewportH) {
       handleViewportResize();
     }
-    const rawDt = Math.min(0.05, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
+    const realFrameDt = Math.max(0.001, Math.min(1.0, (nowMs - lastFrameMs) / 1000));
+    const rawDt = Math.min(0.05, realFrameDt);
     lastFrameMs = nowMs;
 
-    const instFps = 1 / rawDt;
-    fpsSmooth = fpsSmooth * 0.92 + instFps * 0.08;
+    // Честный расчёт FPS по реальному времени кадра (без потолка 20 FPS от clamp rawDt!)
+    const instFps = 1 / realFrameDt;
+    fpsSmooth = fpsSmooth * 0.88 + instFps * 0.12;
     // Мягкий адаптивный DPR: сбавляет только при просадке < 44 FPS на 2+ сек и возвращает при > 56 FPS
     if (screenState === 'playing') {
       const lowFpsThresh = isTouchDevice ? 22 : 44;
@@ -5116,7 +5134,7 @@ async function boot() {
       }
 
       if (vrSystem?.active) {
-        vrSystem.update(rawDt, {
+        vrSystem.update(Math.min(0.10, realFrameDt), {
           screenState,
           nearStation,
           hudSnapshot: {
